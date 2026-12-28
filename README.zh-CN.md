@@ -34,11 +34,12 @@
 git clone https://github.com/trash-boy/vein && cd vein
 
 # 构建 CLI + 守护进程 + TUI（2.1 MB，macOS 与无头 Linux 均可直接编译）
+blood pkg fetch
 blood check --all-errors && blood test && blood lint
 blood build vein.main -o ./vein
 
 # 可选：构建原生 GPU 桌面监控窗（1.8 MB，macOS Metal / Linux Vulkan）
-cd desktop && blood build vein_ui.main -o ../vein-ui && cd ..
+cd desktop && blood pkg fetch && blood build vein_ui.main -o ../vein-ui && cd ..
 ```
 
 ### 2. 启动、脱离与监控

@@ -34,11 +34,12 @@ Install [Blood](https://github.com/anomalyco/blood#get-started), then:
 git clone https://github.com/trash-boy/vein && cd vein
 
 # Build CLI + daemon + TUI (2.1 MB, works on macOS & headless Linux)
+blood pkg fetch
 blood check --all-errors && blood test && blood lint
 blood build vein.main -o ./vein
 
 # Optional: build native GPU desktop monitor (1.8 MB, macOS Metal / Linux Vulkan)
-cd desktop && blood build vein_ui.main -o ../vein-ui && cd ..
+cd desktop && blood pkg fetch && blood build vein_ui.main -o ../vein-ui && cd ..
 ```
 
 ### 2. Run, detach, monitor

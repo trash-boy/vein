@@ -24,6 +24,7 @@ jobs:
       - name: Check, test (including pkg/verify proofs), and lint
         run: |
           blood --version
+          blood pkg fetch
           blood check --all-errors
           blood test
           blood lint
@@ -48,6 +49,7 @@ jobs:
       - name: Check, test, lint, and build native GPU desktop monitor (vein-ui)
         working-directory: desktop
         run: |
+          blood pkg fetch
           blood check --all-errors
           blood test
           blood lint
