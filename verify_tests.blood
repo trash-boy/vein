@@ -1,0 +1,211 @@
+/// Exhaustive formal model checking (`pkg/verify`) and property-based shrinking tests
+/// for Vein's session lifecycle, attach/detach isolation, and agent waiter protocol.
+namespace vein
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct ModelState {
+    machine: SessionMachine,
+    ever_exited: bool,
+    detached_killed_live: bool,
+    starved_on_exit: bool,
+    unsatisfied_waiter_held: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum ModelAction {
+    Output,
+    Approval,
+    Password,
+    Idle,
+    Attach,
+    Detach,
+    WaitBlocked,
+    WaitIdle,
+    WaitReady,
+    WaitExited,
+    Exit,
+    Kill,
+}
+
+@derive(Copy)
+priv struct VeinSpec {
+    max_clients: u8,
+    max_waiters_per_kind: u8,
+}
+
+priv fn to_event(a: ModelAction) -> MachineEvent {
+    match a {
+        .Output => .OutputBurst,
+        .Approval => .QuietApproval,
+        .Password => .QuietPassword,
+        .Idle => .QuietIdle,
+        .Attach => .AttachClient,
+        .Detach => .DetachClient,
+        .WaitBlocked => .AddWaiter(.Blocked),
+        .WaitIdle => .AddWaiter(.Idle),
+        .WaitReady => .AddWaiter(.Ready),
+        .WaitExited => .AddWaiter(.Exited),
+        .Exit => .ProcessExited,
+        .Kill => .KillSession,
+    }
+}
+
+priv fn can_take(spec: VeinSpec, s: ModelState, a: ModelAction) -> bool {
+    let m = s.machine
+    match a {
+        .Attach => m.attached < spec.max_clients,
+        .Detach => m.attached > 0,
+        .WaitBlocked => m.waiters_blocked < spec.max_waiters_per_kind,
+        .WaitIdle => m.waiters_idle < spec.max_waiters_per_kind,
+        .WaitReady => m.waiters_ready < spec.max_waiters_per_kind,
+        .WaitExited => m.waiters_exited < spec.max_waiters_per_kind,
+        _ => true,
+    }
+}
+
+priv fn advance_model(spec: VeinSpec, s: ModelState, a: ModelAction) -> Option<ModelState> {
+    if !can_take(spec, s, a) {
+        return .None
+    }
+    let before = s.machine
+    let next = step_machine(before, to_event(a))
+    // Check that Detach never alters a live session's AgentState
+    let det_bad = (a == ModelAction.Detach) && (before.state != next.state)
+    // Check that Exited never resurrects
+    let ever_ex = s.ever_exited || (next.state == AgentState.Exited)
+    // Check that Exited leaves zero waiters behind
+    let starved = (next.state == AgentState.Exited) && (total_waiters(next) > 0)
+    // Check that no pending waiter is held while its condition is already satisfied
+    let stale_waiter = (next.waiters_blocked > 0 && wait_satisfied(.Blocked, next.state))
+        || (next.waiters_idle > 0 && wait_satisfied(.Idle, next.state))
+        || (next.waiters_ready > 0 && wait_satisfied(.Ready, next.state))
+        || (next.waiters_exited > 0 && wait_satisfied(.Exited, next.state))
+
+    .Some(ModelState {
+        // Normalize last_woke in state-space key to keep the graph compact while checking invariants
+        machine: SessionMachine { last_woke: 0, ..next },
+        ever_exited: ever_ex,
+        detached_killed_live: s.detached_killed_live || det_bad,
+        starved_on_exit: s.starved_on_exit || starved,
+        unsatisfied_waiter_held: s.unsatisfied_waiter_held || stale_waiter,
+    })
+}
+
+impl verify.Named<ModelAction> for VeinSpec {
+    fn action_name(_m: Self, a: ModelAction) -> str {
+        match a {
+            .Output => "output",
+            .Approval => "approval",
+            .Password => "password",
+            .Idle => "idle",
+            .Attach => "attach",
+            .Detach => "detach",
+            .WaitBlocked => "wait_blocked",
+            .WaitIdle => "wait_idle",
+            .WaitReady => "wait_ready",
+            .WaitExited => "wait_exited",
+            .Exit => "exit",
+            .Kill => "kill",
+        }
+    }
+}
+
+impl verify.Model<ModelState, ModelAction> for VeinSpec {
+    fn init(_m: Self, mut out: Vec<ModelState>) {
+        out.push(ModelState {
+            machine: SessionMachine {},
+            ever_exited: false,
+            detached_killed_live: false,
+            starved_on_exit: false,
+            unsatisfied_waiter_held: false,
+        })
+    }
+
+    fn actions(m: Self, s: ModelState, mut out: Vec<ModelAction>) {
+        let all: [ModelAction; 12] = [
+            .Output, .Approval, .Password, .Idle,
+            .Attach, .Detach,
+            .WaitBlocked, .WaitIdle, .WaitReady, .WaitExited,
+            .Exit, .Kill,
+        ]
+        for i in 0..12u64 {
+            let act = all[i]
+            if can_take(m, s, act) {
+                out.push(act)
+            }
+        }
+    }
+
+    fn step(m: Self, s: ModelState, a: ModelAction) -> Option<ModelState> {
+        advance_model(m, s, a)
+    }
+
+    fn check(m: Self, s: ModelState, mut broken: Vec<verify.FailureId>) {
+        if s.ever_exited && s.machine.state != AgentState.Exited {
+            broken.push(verify.FailureId.invariant("vein.session", .Custom("exited session resurrected")))
+        }
+        if s.detached_killed_live {
+            broken.push(verify.FailureId.invariant("vein.session", .Custom("detach mutated live session state")))
+        }
+        if s.starved_on_exit {
+            broken.push(verify.FailureId.invariant("vein.session", .Custom("waiter starved after session exit")))
+        }
+        if s.unsatisfied_waiter_held {
+            broken.push(verify.FailureId.invariant("vein.session", .Custom("satisfied waiter was not woken")))
+        }
+        if s.machine.attached > m.max_clients {
+            broken.push(verify.FailureId.invariant("vein.session", .Custom("attached client count exceeded bound")))
+        }
+        if s.machine.state != AgentState.Blocked && s.machine.block_reason != BlockReason.None {
+            broken.push(verify.FailureId.invariant("vein.session", .Custom("non-blocked session retained block_reason")))
+        }
+    }
+}
+
+test "model check proves all 6 session lifecycle invariants across full reachable state space" {
+    let spec = VeinSpec { max_clients: 2, max_waiters_per_kind: 2 }
+    let model = verify.spec<VeinSpec, ModelState, ModelAction>(spec)
+    let report = model.try_explore(.{ name: "vein-session-lifecycle", deadlock: true })
+    match report.verdict {
+        .Proved { stats } => {
+            match stats {
+                .Graph { states, edges, .. } => {
+                    assert states > 100
+                    assert edges > states
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "property test: random event sequences preserve monotonic exit and waiter soundness" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let m = SessionMachine {}
+    let saw_exit = false
+    for _ in 0..40u64 {
+        let pick = tape.pick(12)
+        let ev: MachineEvent = match pick {
+            0 => .OutputBurst,
+            1 => .QuietApproval,
+            2 => .QuietPassword,
+            3 => .QuietIdle,
+            4 => .AttachClient,
+            5 => .DetachClient,
+            6 => .AddWaiter(.Blocked),
+            7 => .AddWaiter(.Idle),
+            8 => .AddWaiter(.Ready),
+            9 => .AddWaiter(.Exited),
+            10 => .ProcessExited,
+            _ => .KillSession,
+        }
+        m = step_machine(m, ev)
+        assert !saw_exit || m.state == AgentState.Exited
+        if m.state == AgentState.Exited {
+            saw_exit = true
+        }
+        assert m.state != AgentState.Exited || total_waiters(m) == 0
+        assert m.state == AgentState.Blocked || m.block_reason == BlockReason.None
+    }
+}

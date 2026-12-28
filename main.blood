@@ -1,0 +1,582 @@
+/// `vein` — Formally verified terminal runtime for coding agents, written in Blood.
+///
+/// Usage:
+///   vein                           Open interactive TUI dashboard (or `ls` when piped)
+///   vein run [opts] [-- CMD...]    Start a managed PTY session (detached with `--bg`)
+///   vein ls [--json]               List sessions with live working/blocked/idle/exited status
+///   vein attach <name>             Attach interactively (`Ctrl+\` or `Ctrl+B d` to detach)
+///   vein read <name> [opts]        Read clean VT plain-text screen & scrollback
+///   vein send <name> <text>        Send input (or `--ctrl-c`) to a running session
+///   vein wait <name> [opts]        Block until session reaches blocked|idle|ready|exited
+///   vein kill <name | --all>       Terminate session(s)
+///   vein tui                       Open interactive TUI dashboard
+///   vein daemon [start|stop|status|--foreground]
+namespace vein
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(s)) ?? false
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let help = """
+vein ${VEIN_VERSION} — formally verified terminal runtime for coding agents
+
+USAGE:
+  vein                                    Open TUI dashboard (or `ls` if not a TTY)
+  vein run [--bg] [--name NAME] [--cwd D] [-- CMD ARGS...]
+                                          Start a persistent PTY session
+  vein ls [--json]                        List sessions and live agent states
+  vein attach <name>                      Attach to a live session (Ctrl+\\ or Ctrl+B d detaches)
+  vein read <name> [--lines N] [--raw]    Read clean VT text (default 50 lines) or raw VT
+  vein send <name> [--no-enter] [--ctrl-c] <text...>
+                                          Send text or Ctrl-C to a running session
+  vein keys <name> <key...>               Send named keys (enter, esc, up, down, tab, ctrl+c, ...)
+  vein wait <name> [--until blocked|idle|ready|exited] [--output TEXT] [--timeout SEC] [--json]
+                                          Wait until an agent needs input, prints TEXT, settles, or exits
+  vein events [--session NAME] [--count N]
+                                          Stream live session lifecycle events as NDJSON
+  vein kill <name | --all>                Kill one session or all sessions
+  vein tui                                Open the interactive multi-session TUI
+  vein daemon [start|stop|status|--foreground]
+                                          Manage the background PTY daemon
+
+GLOBAL FLAGS:
+  --socket PATH    Override Unix domain socket path (default: $$VEIN_SOCKET or ~/.vein/vein.sock)
+  -V, --version    Print version
+  -h, --help       Show this help
+"""
+    write_stdout(help)
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let chars = std.text.char_count(out)
+    while chars < width {
+        out.push(" ")
+        chars += 1
+    }
+    out
+}
+
+priv fn format_ls_table(sessions: Vec<SessionSummary>) -> str {
+    if sessions.len() == 0 {
+        return "No active sessions. Start one with: vein run --bg --name agent -- claude\n"
+    }
+    let out = "NAME              STATE      PID      ATT  DETAIL\n"
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        let state_col = if s.state == "blocked" {
+            "▲ blocked"
+        } else if s.state == "working" {
+            "● working"
+        } else if s.state == "idle" {
+            "○ idle"
+        } else if s.state == "exited" {
+            "✕ exited"
+        } else {
+            "◌ starting"
+        }
+        let detail = if !s.block_reason.is_empty() {
+            "[${s.block_reason}] ${s.preview}"
+        } else if !s.preview.is_empty() {
+            s.preview.clone()
+        } else {
+            s.program.clone()
+        }
+        let trimmed_detail = if detail.len() > 64 {
+            let b = detail.floor_char_boundary(61)
+            "${detail[0..b]}..."
+        } else {
+            detail
+        }
+        let line = "${pad_right(s.name, 17)} ${pad_right(state_col, 10)} ${pad_right("${s.pid}", 8)} ${pad_right("${s.attached}", 4)} $trimmed_detail\n"
+        out.push(line)
+    }
+    out
+}
+
+priv fn parse_u64_or(raw: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } => fallback, std.Overflow {} => fallback }
+}
+
+priv fn cmd_ls(sock_path: str, args: [str]) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio }
+{
+    let as_json = false
+    for i in 0..args.len() {
+        if args[i] == "--json" { as_json = true }
+    }
+    let resp_res = rpc_call(sock_path, ClientMsg { op: "ls" })
+    match resp_res {
+        .Err(_) => {
+            if as_json {
+                write_stdout("[]\n")
+            } else {
+                write_stdout("No daemon running (0 sessions).\n")
+            }
+            0
+        },
+        .Ok(resp) => {
+            if !resp.ok {
+                std.sys.Stdio.eprintln("vein ls: ${resp.error}")
+                return 1
+            }
+            if as_json {
+                let out = std.json.encode(resp.sessions)
+                out.push("\n")
+                write_stdout(out)
+            } else {
+                write_stdout(format_ls_table(resp.sessions))
+            }
+            0
+        },
+    }
+}
+
+priv fn cmd_run(sock_path: str, args: [str]) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Tty, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc }
+{
+    let bg = false
+    let name = ""
+    let cwd = ""
+    let cmd_args = Vec.new<str>()
+    let after_dash = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if after_dash {
+            cmd_args.push(a.clone())
+        } else if a == "--" {
+            after_dash = true
+        } else if a == "--bg" || a == "-d" {
+            bg = true
+        } else if (a == "--name" || a == "-n") && i + 1 < args.len() {
+            i += 1
+            name = args[i].clone()
+        } else if a == "--cwd" && i + 1 < args.len() {
+            i += 1
+            cwd = args[i].clone()
+        } else if a.starts_with("-") && cmd_args.len() == 0 {
+            std.sys.Stdio.eprintln("vein run: unknown option '$a'")
+            return 2
+        } else {
+            after_dash = true
+            cmd_args.push(a.clone())
+        }
+        i += 1
+    }
+
+    if ensure_daemon(sock_path) is .Err(msg) {
+        std.sys.Stdio.eprintln("vein run: $msg")
+        return 1
+    }
+
+    let (rows, cols) = current_winsize()
+    let program = if cmd_args.len() > 0 { cmd_args[0].clone() } else { default_shell() }
+    let prog_args = Vec.new<str>()
+    for j in 1..cmd_args.len() {
+        prog_args.push(cmd_args[j].clone())
+    }
+    let resolved_cwd = if cwd.is_empty() {
+        std.sys.Fs.resolve(".") ?? "."
+    } else {
+        cwd
+    }
+
+    let resp_res = rpc_call(sock_path, ClientMsg {
+        op: "run",
+        name: name,
+        program: program,
+        args: move prog_args,
+        cwd: resolved_cwd,
+        rows: rows,
+        cols: cols,
+    })
+    let .Ok(resp) = resp_res else {
+        std.sys.Stdio.eprintln("vein run: daemon communication failed")
+        return 1
+    }
+    if !resp.ok {
+        std.sys.Stdio.eprintln("vein run: ${resp.error}")
+        return 1
+    }
+
+    if bg || !std.sys.Stdio.is_tty(0) {
+        write_stdout("${resp.name} (pid ${resp.pid})\n")
+        return 0
+    }
+    attach_session(sock_path, resp.name)
+}
+
+priv fn cmd_read(sock_path: str, args: [str]) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio }
+{
+    let name = ""
+    let lines: u64 = 50
+    let raw = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--lines" || a == "-n") && i + 1 < args.len() {
+            i += 1
+            lines = parse_u64_or(args[i], 50)
+        } else if a == "--raw" {
+            raw = true
+        } else if name.is_empty() {
+            name = a.clone()
+        }
+        i += 1
+    }
+    if name.is_empty() {
+        std.sys.Stdio.eprintln("usage: vein read <name> [--lines N] [--raw]")
+        return 2
+    }
+    let resp_res = rpc_call(sock_path, ClientMsg { op: "read", name: name, lines: lines, raw: raw })
+    let .Ok(resp) = resp_res else {
+        std.sys.Stdio.eprintln("vein read: cannot reach daemon at $sock_path")
+        return 1
+    }
+    if !resp.ok {
+        std.sys.Stdio.eprintln("vein read: ${resp.error}")
+        return 1
+    }
+    let out = resp.text
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    write_stdout(out)
+    0
+}
+
+priv fn cmd_send(sock_path: str, args: [str]) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio }
+{
+    let name = ""
+    let enter = true
+    let ctrl_c = false
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--no-enter" {
+            enter = false
+        } else if a == "--ctrl-c" {
+            ctrl_c = true
+        } else if name.is_empty() {
+            name = a.clone()
+        } else {
+            parts.push(a.clone())
+        }
+        i += 1
+    }
+    if name.is_empty() || (!ctrl_c && parts.len() == 0) {
+        std.sys.Stdio.eprintln("usage: vein send <name> [--no-enter] [--ctrl-c] <text...>")
+        return 2
+    }
+    let req = if ctrl_c {
+        ClientMsg { op: "send", name: name, data_b64: b64_encode([0x03u8]), enter: false }
+    } else {
+        ClientMsg { op: "send", name: name, text: std.text.join(parts, " "), enter: enter }
+    }
+    let resp_res = rpc_call(sock_path, req)
+    let .Ok(resp) = resp_res else {
+        std.sys.Stdio.eprintln("vein send: cannot reach daemon")
+        return 1
+    }
+    if !resp.ok {
+        std.sys.Stdio.eprintln("vein send: ${resp.error}")
+        return 1
+    }
+    0
+}
+
+priv fn cmd_keys(sock_path: str, args: [str]) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio }
+{
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: vein keys <name> <key...> (e.g. enter esc up down tab ctrl+c)")
+        return 2
+    }
+    let name = args[0].clone()
+    let tokens = Vec.new<str>()
+    for i in 1..args.len() {
+        tokens.push(args[i].clone())
+    }
+    let bytes = encode_key_tokens(tokens)
+    let resp_res = rpc_call(sock_path, ClientMsg {
+        op: "send",
+        name: name,
+        data_b64: b64_encode(bytes),
+        enter: false,
+    })
+    let .Ok(resp) = resp_res else {
+        std.sys.Stdio.eprintln("vein keys: cannot reach daemon")
+        return 1
+    }
+    if !resp.ok {
+        std.sys.Stdio.eprintln("vein keys: ${resp.error}")
+        return 1
+    }
+    0
+}
+
+priv fn cmd_events(sock_path: str, args: [str]) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env }
+{
+    let session_filter = ""
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--session" || a == "-s") && i + 1 < args.len() {
+            i += 1
+            session_filter = args[i].clone()
+        } else if (a == "--count" || a == "-n") && i + 1 < args.len() {
+            i += 1
+            count = parse_u64_or(args[i], 0)
+        } else if session_filter.is_empty() && !a.starts_with("-") {
+            session_filter = a.clone()
+        }
+        i += 1
+    }
+    if ensure_daemon(sock_path) is .Err(msg) {
+        std.sys.Stdio.eprintln("vein events: $msg")
+        return 1
+    }
+    stream_events(sock_path, session_filter, count)
+}
+
+priv fn cmd_wait(sock_path: str, args: [str]) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio }
+{
+    let name = ""
+    let until = "ready"
+    let output_match = ""
+    let timeout_sec: u64 = 0
+    let as_json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--until" && i + 1 < args.len() {
+            i += 1
+            until = args[i].clone()
+        } else if (a == "--output" || a == "-o") && i + 1 < args.len() {
+            i += 1
+            output_match = args[i].clone()
+        } else if a == "--timeout" && i + 1 < args.len() {
+            i += 1
+            timeout_sec = parse_u64_or(args[i], 0)
+        } else if a == "--json" {
+            as_json = true
+        } else if name.is_empty() {
+            name = a.clone()
+        }
+        i += 1
+    }
+    if name.is_empty() {
+        std.sys.Stdio.eprintln("usage: vein wait <name> [--until blocked|idle|ready|exited] [--output TEXT] [--timeout SEC] [--json]")
+        return 2
+    }
+    let resp_res = rpc_call(sock_path, ClientMsg {
+        op: "wait",
+        name: name,
+        until: until,
+        output_match: output_match,
+        timeout_ms: timeout_sec * 1000,
+    })
+    let .Ok(resp) = resp_res else {
+        std.sys.Stdio.eprintln("vein wait: cannot reach daemon")
+        return 1
+    }
+    if as_json {
+        let line = std.json.encode(resp)
+        line.push("\n")
+        write_stdout(line)
+        return if resp.ok { 0 } else { 1 }
+    }
+    if !resp.ok {
+        std.sys.Stdio.eprintln("vein wait: ${resp.error} (state=${resp.state})")
+        return 1
+    }
+    let detail = if !resp.block_reason.is_empty() { " (${resp.block_reason})" } else { "" }
+    let line = "${resp.name}: ${resp.state}$detail\n"
+    write_stdout(line)
+    0
+}
+
+priv fn cmd_kill(sock_path: str, args: [str]) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio }
+{
+    let name = ""
+    let all = false
+    for i in 0..args.len() {
+        if args[i] == "--all" || args[i] == "-a" {
+            all = true
+        } else if name.is_empty() {
+            name = args[i].clone()
+        }
+    }
+    if !all && name.is_empty() {
+        std.sys.Stdio.eprintln("usage: vein kill <name | --all>")
+        return 2
+    }
+    let resp_res = rpc_call(sock_path, ClientMsg { op: "kill", name: name, all: all })
+    let .Ok(resp) = resp_res else {
+        std.sys.Stdio.eprintln("vein kill: cannot reach daemon")
+        return 1
+    }
+    if !resp.ok {
+        std.sys.Stdio.eprintln("vein kill: ${resp.error}")
+        return 1
+    }
+    0
+}
+
+priv fn cmd_daemon(sock_path: str, args: [str]) -> u8
+    needs {
+        pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net,
+        std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock
+    }
+{
+    let sub = if args.len() > 0 { args[0] } else { "status" }
+    if sub == "--foreground" || sub == "fg" {
+        return run_daemon(sock_path)
+    }
+    if sub == "start" {
+        match ensure_daemon(sock_path) {
+            .Ok(()) => {
+                if ping_daemon(sock_path) is .Some(p) {
+                    write_stdout("vein daemon running (pid ${p.pid}, socket $sock_path)\n")
+                }
+                return 0
+            },
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("vein daemon start: $msg")
+                return 1
+            },
+        }
+    }
+    if sub == "stop" {
+        if rpc_call(sock_path, ClientMsg { op: "shutdown" }) is .Ok(resp) {
+            if resp.ok {
+                write_stdout("vein daemon stopped\n")
+                return 0
+            }
+        }
+        std.sys.Stdio.eprintln("vein daemon: not running")
+        return 0
+    }
+    // status
+    match ping_daemon(sock_path) {
+        .Some(p) => {
+            write_stdout("running (pid ${p.pid}, v${p.version}, sessions ${p.text}, uptime ${p.uptime_ms}ms, socket $sock_path)\n")
+            0
+        },
+        .None => {
+            write_stdout("stopped (socket $sock_path)\n")
+            1
+        },
+    }
+}
+
+priv fn dispatch(raw_args: [str]) -> u8
+    needs {
+        pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+        std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals,
+        std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock
+    }
+{
+    let sock_path = default_socket_path()
+    let rest = Vec.new<str>()
+    let i: u64 = 0
+    while i < raw_args.len() {
+        let a = raw_args[i]
+        if a == "--socket" && i + 1 < raw_args.len() {
+            i += 1
+            sock_path = raw_args[i].clone()
+        } else {
+            rest.push(a.clone())
+        }
+        i += 1
+    }
+
+    if rest.len() == 0 {
+        if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
+            return run_tui(sock_path)
+        }
+        return cmd_ls(sock_path, [])
+    }
+
+    let sub = rest[0]
+    let sub_args = Vec.new<str>()
+    for j in 1..rest.len() {
+        sub_args.push(rest[j].clone())
+    }
+
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        print_usage()
+        return 0
+    }
+    if sub == "-V" || sub == "--version" || sub == "version" {
+        write_stdout("vein ${VEIN_VERSION}\n")
+        return 0
+    }
+    if sub == "run" {
+        return cmd_run(sock_path, sub_args)
+    }
+    if sub == "ls" || sub == "list" {
+        return cmd_ls(sock_path, sub_args)
+    }
+    if sub == "attach" || sub == "a" {
+        if sub_args.len() == 0 {
+            std.sys.Stdio.eprintln("usage: vein attach <name>")
+            return 2
+        }
+        return attach_session(sock_path, sub_args[0])
+    }
+    if sub == "read" {
+        return cmd_read(sock_path, sub_args)
+    }
+    if sub == "send" {
+        return cmd_send(sock_path, sub_args)
+    }
+    if sub == "keys" {
+        return cmd_keys(sock_path, sub_args)
+    }
+    if sub == "events" {
+        return cmd_events(sock_path, sub_args)
+    }
+    if sub == "wait" {
+        return cmd_wait(sock_path, sub_args)
+    }
+    if sub == "kill" {
+        return cmd_kill(sock_path, sub_args)
+    }
+    if sub == "tui" || sub == "ui" {
+        return run_tui(sock_path)
+    }
+    if sub == "daemon" {
+        return cmd_daemon(sock_path, sub_args)
+    }
+
+    std.sys.Stdio.eprintln("vein: unknown command '$sub' (try `vein --help`)")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, pty.PtySys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        dispatch(std.os.args())
+    }
+}
+
+test "format_ls_table formats live agent states and empty state cleanly" {
+    let empty = format_ls_table([])
+    assert empty.contains("No active sessions")
+    let table = format_ls_table([
+        SessionSummary { name: "claude", program: "claude", pid: 4242, state: "blocked", block_reason: "approval prompt", preview: "Allow bash? [y/N]", attached: 1 },
+        SessionSummary { name: "build", program: "cargo", pid: 4243, state: "working", preview: "Compiling vein...", attached: 0 },
+    ])
+    assert table.contains("▲ blocked")
+    assert table.contains("● working")
+    assert table.contains("[approval prompt]")
+}

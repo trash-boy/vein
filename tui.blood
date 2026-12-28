@@ -1,0 +1,376 @@
+/// Interactive multi-session TUI dashboard built on Blood's `pkg/terminal` (`namespace vein`).
+///
+/// Rendering (`draw_dashboard`) is pure over `terminal.Grid` so it can be unit-tested without a
+/// real TTY, while `run_tui` drives `terminal.Host` + `terminal.Screen` and seamlessly transitions
+/// into live `attach_session` when you press Enter on a session.
+namespace vein
+
+/// Pure UI state for the interactive Vein TUI dashboard.
+pub struct TuiState {
+    pub sessions: Vec<SessionSummary> = [],
+    pub selected: u64 = 0,
+    pub preview_text: str = "",
+    pub daemon_pid: u32 = 0,
+    pub status_msg: str = "",
+    pub input_mode: bool = false,
+    pub input_buf: str = "",
+    pub rev: u64 = 1,
+}
+
+priv fn state_badge_style(state: str) -> (str, terminal.Style) {
+    if state == "working" {
+        ("● WORK", terminal.style_full(terminal.rgb(80, 220, 140), terminal.Color.Default, terminal.ATTR_BOLD))
+    } else if state == "blocked" {
+        ("▲ WAIT", terminal.style_full(terminal.rgb(255, 190, 60), terminal.Color.Default, terminal.ATTR_BOLD))
+    } else if state == "idle" {
+        ("○ IDLE", terminal.style_fg(terminal.rgb(140, 175, 220)))
+    } else if state == "exited" {
+        ("✕ EXIT", terminal.style_fg(terminal.rgb(130, 130, 140)))
+    } else {
+        ("◌ INIT", terminal.style_fg(terminal.rgb(180, 150, 240)))
+    }
+}
+
+priv fn count_states(sessions: Vec<SessionSummary>) -> (u64, u64, u64, u64) {
+    let w: u64 = 0
+    let b: u64 = 0
+    let id: u64 = 0
+    let ex: u64 = 0
+    for i in 0..sessions.len() {
+        let st = sessions[i].state
+        if st == "working" || st == "starting" {
+            w += 1
+        } else if st == "blocked" {
+            b += 1
+        } else if st == "idle" {
+            id += 1
+        } else {
+            ex += 1
+        }
+    }
+    (w, b, id, ex)
+}
+
+/// Pure renderer that draws the full Vein dashboard onto `g`.
+pub fn draw_dashboard(mut g: terminal.Grid, state: TuiState) {
+    let cols = g.cols
+    let rows = g.rows
+    if cols < 20 || rows < 8 {
+        let _ = terminal.put_str_fit(mut g, 0, 0, cols, "vein: terminal too small", terminal.default_style(), .Right)
+        return
+    }
+
+    let bg_bar = terminal.rgb(26, 29, 38)
+    let bar_style = terminal.style_full(terminal.rgb(235, 238, 245), bg_bar, terminal.ATTR_BOLD)
+    let brand_style = terminal.style_full(terminal.rgb(255, 95, 105), bg_bar, terminal.ATTR_BOLD)
+    let dim_style = terminal.style_fg(terminal.rgb(125, 133, 148))
+    let border_style = terminal.style_fg(terminal.rgb(72, 82, 102))
+    let sel_bg = terminal.rgb(42, 52, 74)
+    let sel_style = terminal.style_full(terminal.rgb(245, 248, 255), sel_bg, terminal.ATTR_BOLD)
+    let norm_style = terminal.style_fg(terminal.rgb(215, 220, 230))
+    let warn_style = terminal.style_full(terminal.rgb(255, 195, 70), terminal.Color.Default, terminal.ATTR_BOLD)
+
+    terminal.clear_rect(mut g, terminal.rect(0, 0, cols, rows), terminal.default_style())
+
+    // Top bar
+    terminal.fill_rect(mut g, terminal.rect(0, 0, cols, 1), std.text.Char(32u32), bar_style)
+    let _ = terminal.put_str_fit(mut g, 1, 0, 14, " VEIN v${VEIN_VERSION} ", brand_style, .Right)
+    let (cw, cb, ci, ce) = count_states(state.sessions)
+    let summary = "daemon:${state.daemon_pid}  ● work:$cw  ▲ blocked:$cb  ○ idle:$ci  ✕ exit:$ce"
+    let _ = terminal.put_str_fit(mut g, 16, 0, cols - 17, summary, bar_style, .Right)
+
+    // Split layout: left list + right live screen preview
+    let body_y: u64 = 1
+    let body_h: u64 = rows - 2
+    let left_w: u64 = if cols >= 90 { 34 } else { cols / 3 }
+    let right_x: u64 = left_w
+    let right_w: u64 = cols - left_w
+
+    terminal.draw_box(mut g, terminal.rect(0, body_y, left_w, body_h), .Rounded, border_style)
+    terminal.draw_box(mut g, terminal.rect(right_x, body_y, right_w, body_h), .Rounded, border_style)
+    let _ = terminal.put_str_fit(mut g, 2, body_y, left_w - 4, " Sessions (${state.sessions.len()}) ", terminal.style_full(terminal.rgb(220, 226, 240), terminal.Color.Default, terminal.ATTR_BOLD), .Right)
+
+    // Left pane: session list
+    let inner_h = if body_h > 2 { body_h - 2 } else { 0 }
+    if state.sessions.len() == 0 {
+        let _ = terminal.put_str_fit(mut g, 2, body_y + 2, left_w - 4, "No sessions running.", dim_style, .Right)
+        let _ = terminal.put_str_fit(mut g, 2, body_y + 3, left_w - 4, "Press 'n' to spawn a shell.", dim_style, .Right)
+    } else {
+        for i in 0..state.sessions.len() {
+            if i >= inner_h { break }
+            let row = body_y + 1 + i
+            let sess = state.sessions[i]
+            let is_sel = i == state.selected
+            let (badge, bstyle) = state_badge_style(sess.state)
+            if is_sel {
+                terminal.fill_rect(mut g, terminal.rect(1, row, left_w - 2, 1), std.text.Char(32u32), sel_style)
+            }
+            let badge_st = if is_sel {
+                terminal.style_full(bstyle.fg, sel_bg, terminal.ATTR_BOLD)
+            } else {
+                bstyle
+            }
+            let name_st = if is_sel { sel_style } else { norm_style }
+            let _ = terminal.put_str_fit(mut g, 2, row, 7, badge, badge_st, .Right)
+            let att_tag = if sess.attached > 0 { " [${sess.attached}]" } else { "" }
+            let label = "${sess.name}$att_tag"
+            let _ = terminal.put_str_fit(mut g, 10, row, left_w - 11, label, name_st, .Right)
+        }
+    }
+
+    // Right pane: selected session header + live VT plain-text preview
+    if state.sessions.len() > 0 && state.selected < state.sessions.len() {
+        let cur = state.sessions[state.selected]
+        let title_line = " ${cur.name} · pid ${cur.pid} · ${cur.state} "
+        let _ = terminal.put_str_fit(mut g, right_x + 2, body_y, right_w - 4, title_line, terminal.style_full(terminal.rgb(220, 226, 240), terminal.Color.Default, terminal.ATTR_BOLD), .Right)
+
+        let meta_row = body_y + 1
+        let meta = if !cur.block_reason.is_empty() {
+            "NEEDS INPUT: ${cur.block_reason}  |  cmd: ${cur.program}  |  cwd: ${cur.cwd}"
+        } else {
+            "cmd: ${cur.program}  |  cwd: ${cur.cwd}  |  ${cur.cols}x${cur.rows}"
+        }
+        let meta_st = if !cur.block_reason.is_empty() { warn_style } else { dim_style }
+        let _ = terminal.put_str_fit(mut g, right_x + 2, meta_row, right_w - 4, meta, meta_st, .Middle)
+        terminal.hline(mut g, right_x + 1, body_y + 2, right_w - 2, .Single, border_style)
+
+        let prev_top = body_y + 3
+        let prev_h = if body_h > 4 { body_h - 4 } else { 0 }
+        let prev_w = if right_w > 4 { right_w - 4 } else { 0 }
+        let lines = state.preview_text.lines()
+        let total_lines = lines.len()
+        let start = if total_lines > prev_h { total_lines - prev_h } else { 0 }
+        let y: u64 = 0
+        for idx in start..total_lines {
+            if y >= prev_h { break }
+            let clean = terminal.sanitize(lines[idx])
+            let _ = terminal.put_str_fit(mut g, right_x + 2, prev_top + y, prev_w, clean, norm_style, .Right)
+            y += 1
+        }
+    } else {
+        let _ = terminal.put_str_fit(mut g, right_x + 2, body_y, right_w - 4, " Live Preview ", dim_style, .Right)
+        let _ = terminal.put_str_fit(mut g, right_x + 2, body_y + 2, right_w - 4, "Select a session or press 'n' to start one.", dim_style, .Right)
+    }
+
+    // Bottom bar (inline send prompt OR keybinding help + status message)
+    let bot_y = rows - 1
+    terminal.fill_rect(mut g, terminal.rect(0, bot_y, cols, 1), std.text.Char(32u32), bar_style)
+    if state.input_mode {
+        let prompt = " send> ${state.input_buf}_   (Enter send, Esc cancel)"
+        let _ = terminal.put_str_fit(mut g, 1, bot_y, cols - 2, prompt, warn_style, .Left)
+    } else if !state.status_msg.is_empty() {
+        let _ = terminal.put_str_fit(mut g, 1, bot_y, cols - 2, " ${state.status_msg}", bar_style, .Right)
+    } else {
+        let keys = " [↑/↓/j/k] select  [Enter] attach  [s] send  [n] new  [x] kill  [r] refresh  [q] quit"
+        let _ = terminal.put_str_fit(mut g, 1, bot_y, cols - 2, keys, bar_style, .Right)
+    }
+}
+
+priv fn refresh_tui_data(sock_path: str, mut state: TuiState) needs { std.sys.Unix, std.sys.Net } {
+    if ping_daemon(sock_path) is .Some(p) {
+        state.daemon_pid = p.pid
+    }
+    if rpc_call(sock_path, ClientMsg { op: "ls" }) is .Ok(resp) {
+        if resp.ok {
+            state.sessions = resp.sessions
+            if state.sessions.len() == 0 {
+                state.selected = 0
+                state.preview_text = ""
+            } else {
+                if state.selected >= state.sessions.len() {
+                    state.selected = state.sessions.len() - 1
+                }
+                let sel_name = state.sessions[state.selected].name.clone()
+                if rpc_call(sock_path, ClientMsg { op: "read", name: sel_name, lines: 80 }) is .Ok(r) {
+                    if r.ok {
+                        state.preview_text = r.text
+                    }
+                }
+            }
+            state.rev += 1
+        }
+    }
+}
+
+/// Runs the interactive multi-session TUI dashboard. Pressing Enter drops cleanly into
+/// `attach_session`, and detaching (`Ctrl+\` or `Ctrl+B d`) returns directly to the dashboard.
+pub fn run_tui(sock_path: str) -> u8
+    needs {
+        terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+        std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Tty, std.sys.Stdio,
+        std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+    }
+{
+    if ensure_daemon(sock_path) is .Err(msg) {
+        std.sys.Stdio.eprintln("vein: $msg")
+        return 1
+    }
+
+    let state = TuiState {}
+    refresh_tui_data(sock_path, mut state)
+
+    loop {
+        let h = terminal.Host.open()
+        let ws = h.size()
+        let cols: u16 = if ws.ws_col > 0 { ws.ws_col } else { 80 }
+        let rows: u16 = if ws.ws_row > 0 { ws.ws_row } else { 24 }
+        let caps = terminal.caps_from_env()
+        let scr = terminal.Screen.from_caps(caps, .Dark, cols, rows)
+
+        let raw_in: [u8; 512] = [0u8; 512]
+        let last_refresh_ns = std.perf.now_ns()
+        let attach_target = ""
+        let quit = false
+
+        while !quit && attach_target.is_empty() {
+            let now_ns = std.perf.now_ns()
+            if now_ns >= last_refresh_ns + 400_000_000 {
+                refresh_tui_data(sock_path, mut state)
+                last_refresh_ns = now_ns
+            }
+
+            let cur_ws = h.size()
+            if cur_ws.ws_col > 0 && cur_ws.ws_row > 0 && (cur_ws.ws_col != scr.cols || cur_ws.ws_row != scr.rows) {
+                scr.fit(cur_ws.ws_col, cur_ws.ws_row)
+                state.rev += 1
+            }
+
+            draw_dashboard(mut scr.grid, state)
+            let bytes = scr.present(state.rev)
+            if bytes > 0 {
+                let _ = h.show(mut scr, bytes)
+            }
+
+            let deadline = scr.wait_deadline(h.now() + 200_000_000)
+            let n = h.read(deadline, mut raw_in)
+            if n > 0 {
+                let slice = raw_in[0..n.to_u64()]
+                scr.keys_from_start()
+                loop {
+                    let ev = scr.read_event(slice)
+                    match ev {
+                        .None => break,
+                        .Resize { cols: nc, rows: nr, .. } => {
+                            if nc > 0 && nr > 0 {
+                                scr.fit(nc.to_u16(), nr.to_u16())
+                                state.rev += 1
+                            }
+                        },
+                        .Key { code, mods, kind, .. } => {
+                            if kind == terminal.KEY_RELEASE { continue }
+                            if state.input_mode {
+                                if code == terminal.KEY_ESCAPE {
+                                    state.input_mode = false
+                                    state.input_buf = ""
+                                    state.status_msg = ""
+                                    state.rev += 1
+                                } else if code == terminal.KEY_ENTER {
+                                    if state.sessions.len() > 0 && state.selected < state.sessions.len() {
+                                        let target = state.sessions[state.selected].name.clone()
+                                        let txt = state.input_buf.clone()
+                                        let _ = rpc_call(sock_path, ClientMsg {
+                                            op: "send",
+                                            name: target.clone(),
+                                            text: txt,
+                                            enter: true,
+                                        })
+                                        state.status_msg = "sent to $target"
+                                    }
+                                    state.input_mode = false
+                                    state.input_buf = ""
+                                    refresh_tui_data(sock_path, mut state)
+                                } else if code == terminal.KEY_BACKSPACE {
+                                    if state.input_buf.len() > 0 {
+                                        let new_len = state.input_buf.floor_char_boundary(state.input_buf.len() - 1)
+                                        state.input_buf = state.input_buf[0..new_len].clone()
+                                        state.rev += 1
+                                    }
+                                } else if code >= 32 && code < 127 && (mods & terminal.MOD_CTRL) == 0 {
+                                    let b = std.bytes.Bytes.new()
+                                    b.push_byte(code.to_u8())
+                                    if (try b.to_str()) is .Ok(ch) {
+                                        state.input_buf.push(ch)
+                                        state.rev += 1
+                                    }
+                                }
+                            } else {
+                                state.status_msg = ""
+                                if code == 'q' || (code == 'c' && (mods & terminal.MOD_CTRL) != 0) {
+                                    quit = true
+                                } else if code == terminal.KEY_DOWN || code == 'j' {
+                                    if state.sessions.len() > 0 && state.selected + 1 < state.sessions.len() {
+                                        state.selected += 1
+                                        refresh_tui_data(sock_path, mut state)
+                                    }
+                                } else if code == terminal.KEY_UP || code == 'k' {
+                                    if state.selected > 0 {
+                                        state.selected -= 1
+                                        refresh_tui_data(sock_path, mut state)
+                                    }
+                                } else if code == terminal.KEY_ENTER {
+                                    if state.sessions.len() > 0 && state.selected < state.sessions.len() {
+                                        attach_target = state.sessions[state.selected].name.clone()
+                                    }
+                                } else if code == 's' {
+                                    if state.sessions.len() > 0 {
+                                        state.input_mode = true
+                                        state.input_buf = ""
+                                        state.rev += 1
+                                    }
+                                } else if code == 'n' {
+                                    let _ = rpc_call(sock_path, ClientMsg {
+                                        op: "run",
+                                        rows: rows,
+                                        cols: cols,
+                                    })
+                                    state.status_msg = "spawned new shell session"
+                                    refresh_tui_data(sock_path, mut state)
+                                } else if code == 'x' || code == 'd' {
+                                    if state.sessions.len() > 0 && state.selected < state.sessions.len() {
+                                        let target = state.sessions[state.selected].name.clone()
+                                        let _ = rpc_call(sock_path, ClientMsg { op: "kill", name: target.clone() })
+                                        state.status_msg = "killed $target"
+                                        refresh_tui_data(sock_path, mut state)
+                                    }
+                                } else if code == 'r' {
+                                    refresh_tui_data(sock_path, mut state)
+                                    state.status_msg = "refreshed"
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+        }
+
+        let _ = terminal.Host.close(move h)
+
+        if quit {
+            return 0
+        }
+        if !attach_target.is_empty() {
+            let _ = attach_session(sock_path, attach_target)
+            refresh_tui_data(sock_path, mut state)
+        }
+    }
+    0
+}
+
+test "draw_dashboard renders empty and populated session states without panicking" {
+    let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .None, false)
+    let scr = terminal.Screen.from_caps(caps, .Dark, 100, 28)
+    let st = TuiState {
+        daemon_pid: 1234,
+        sessions: [
+            SessionSummary { name: "claude", program: "claude", cwd: "/repo", pid: 2001, state: "blocked", block_reason: "approval prompt", attached: 1 },
+            SessionSummary { name: "codex", program: "codex", cwd: "/repo", pid: 2002, state: "working", attached: 0 },
+            SessionSummary { name: "tests", program: "/bin/sh", cwd: "/repo", pid: 2003, state: "idle", attached: 0 },
+        ],
+        selected: 0,
+        preview_text: "Running blood test...\nDo you want to proceed? [y/N]",
+    }
+    draw_dashboard(mut scr.grid, st)
+    let bytes = scr.present(1)
+    assert bytes > 0
+}

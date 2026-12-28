@@ -1,0 +1,1364 @@
+/// Single-threaded `kqueue`/`epoll` PTY multiplexer daemon (`namespace vein`).
+///
+/// Owns every spawned `pty.Pty` (statically linear — zero handle leaks possible), feeds all
+/// output through `pkg/vt` for clean screen snapshots and `OSC 133` prompt tracking, classifies
+/// live agent activity (`starting / working / blocked / idle / exited`), wakes `wait`
+/// subscribers, and multiplexes live `attach` streams over an owner-only (`0o600`) Unix socket.
+namespace vein
+
+priv const TOKEN_LISTENER: u64 = 1
+priv const TOKEN_SIGNAL: u64 = 2
+priv const TOKEN_CLIENT_BASE: u64 = 1000
+priv const TOKEN_PTY_BASE: u64 = 10_000_000
+
+/// Connection mode for a Unix socket client.
+priv enum ConnMode {
+    Rpc,
+    Waiting {
+        session_name: str,
+        target: WaitTarget,
+        output_match: str,
+        deadline_ns: u64,
+    },
+    Attached {
+        session_name: str,
+    },
+    Subscribed {
+        session_filter: str,
+    },
+}
+
+/// Per-client non-blocking socket buffers and mode.
+priv struct ClientConn {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    mode: ConnMode,
+}
+
+priv fn ClientConn.new() -> ClientConn {
+    ClientConn {
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(8192),
+        mode: .Rpc,
+    }
+}
+
+/// One managed terminal session. Linear because it owns `Option<pty.Pty>`.
+priv struct Session {
+    name: str,
+    program: str,
+    cwd: str,
+    pid: u32,
+    rows: u16,
+    cols: u16,
+    pty_fd: i32,
+    pty_handle: Option<pty.Pty>,
+    term: vt.Terminal,
+    machine: SessionMachine,
+    shell_phase: ShellPhase,
+    exit_code: i64,
+    created_ns: u64,
+    last_output_ns: u64,
+    has_output: bool,
+    total_bytes: u64,
+}
+
+/// Outcome of one non-blocking socket read/write attempt.
+@derive(Copy)
+priv enum IoStep {
+    Moved(u64),
+    Blocked,
+    Ended,
+    Failed,
+}
+
+priv fn io_step_of(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn close_sock_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn watch_fd(mut poll: std.sys.Poller, fd: i32, raw_token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn watch_client(mut poll: std.sys.Poller, fd: i32, want_write: bool) -> bool needs { std.sys.Poll } {
+    let interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    watch_fd(mut poll, fd, TOKEN_CLIENT_BASE + fd.to_u64(), interest)
+}
+
+priv fn sock_read_some(fd: i32, mut into: std.bytes.Bytes) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: IoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 8192)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => io_step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn sock_write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: IoStep = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => io_step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn push_str_bytes(mut dst: std.bytes.Bytes, s: str) {
+    dst.push_str(s)
+}
+
+priv fn queue_msg(mut c: ClientConn, msg: ServerMsg) {
+    push_str_bytes(mut c.outbox, encode_server_line(msg))
+}
+
+priv fn flush_conn(mut poll: std.sys.Poller, fd: i32, mut c: ClientConn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: IoStep = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match sock_write_some(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            watch_client(mut poll, fd, c.outbox.len() > 0)
+        },
+        _ => false,
+    }
+}
+
+priv fn exit_code_of(st: pty.ExitStatus) -> i64 {
+    match st {
+        .Exited(c) => c.to_i64(),
+        .Signaled(sig) => 128 + sig.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+priv fn parse_signal(raw: str) -> pty.Signal {
+    if raw == "KILL" || raw == "kill" || raw == "9" {
+        .Kill
+    } else if raw == "TERM" || raw == "term" || raw == "15" {
+        .Terminate
+    } else if raw == "HUP" || raw == "hup" || raw == "1" {
+        .Hangup
+    } else if raw == "QUIT" || raw == "quit" || raw == "3" {
+        .Quit
+    } else {
+        .Interrupt
+    }
+}
+
+priv fn close_session(move s: Session, kill_first: bool, mut poll: std.sys.Poller) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    if s.pty_fd >= 0 {
+        std.sys.Poll.deregister(mut poll, s.pty_fd) ?? ()
+    }
+    match move s.pty_handle {
+        .Some(p) => {
+            if kill_first {
+                let _ = pty.Pty.kill_and_close(move p)
+            } else {
+                let _ = pty.Pty.close(move p)
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn drop_empty_sessions(move kept: Vec<Session>) needs { pty.PtySys, std.os.Libc } {
+    Vec.drain_with(move kept) { move s =>
+        match move s.pty_handle {
+            .Some(p) => { let _ = pty.Pty.kill_and_close(move p) },
+            .None => (),
+        }
+    }
+}
+
+priv fn put_pty_back(mut slot: Option<pty.Pty>, move p: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    let old = std.mem.replace(mut slot, .Some(move p))
+    match move old {
+        .Some(prev) => { let _ = pty.Pty.kill_and_close(move prev) },
+        .None => (),
+    }
+}
+
+priv fn session_summary(s: Session, now_ns: u64) -> SessionSummary {
+    let uptime_ms = if now_ns >= s.created_ns { (now_ns - s.created_ns) / 1_000_000 } else { 0 }
+    let quiet_ms = if now_ns >= s.last_output_ns { (now_ns - s.last_output_ns) / 1_000_000 } else { 0 }
+    let plain = s.term.format_plain(0)
+    let preview = last_non_empty_line(plain)
+    let vt_cwd = s.term.cwd()
+    let title = s.term.title()
+    SessionSummary {
+        name: s.name.clone(),
+        program: s.program.clone(),
+        cwd: s.cwd.clone(),
+        pid: s.pid,
+        rows: s.rows,
+        cols: s.cols,
+        state: s.machine.state.label(),
+        block_reason: s.machine.block_reason.label(),
+        exit_code: s.exit_code,
+        attached: s.machine.attached.to_u64(),
+        total_bytes: s.total_bytes,
+        uptime_ms: uptime_ms,
+        quiet_ms: quiet_ms,
+        preview: preview,
+        title: title,
+        vt_cwd: vt_cwd,
+    }
+}
+
+/// Sends a message to every connected client currently attached to `session_name`.
+priv fn broadcast_attached(
+    mut conns: Map<i32, ClientConn>,
+    mut poll: std.sys.Poller,
+    session_name: str,
+    msg: ServerMsg,
+) needs { std.sys.Poll, std.sys.Net } {
+    let fds = Vec.new<i32>()
+    conns.for_each { fd, c =>
+        match c.mode {
+            .Attached { session_name: target } => {
+                if target == session_name {
+                    fds.push(fd)
+                }
+            },
+            _ => (),
+        }
+    }
+    let line = encode_server_line(msg)
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let .Some(c) = conns.remove(fd) else { continue }
+        push_str_bytes(mut c.outbox, line)
+        if flush_conn(mut poll, fd, mut c) {
+            conns.insert(fd, move c)
+        } else {
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            close_sock_fd(fd)
+        }
+    }
+}
+
+priv struct EventPayload {
+    event: str = "",
+    session: str = "",
+    state: str = "",
+    block_reason: str = "",
+    exit_code: i64 = -1,
+    detail: str = "",
+}
+
+/// Publishes a lifecycle event to every `Subscribed` client watching `ev.session` (or all).
+priv fn broadcast_event(
+    mut conns: Map<i32, ClientConn>,
+    mut poll: std.sys.Poller,
+    ev: EventPayload,
+) needs { std.sys.Poll, std.sys.Net } {
+    let fds = Vec.new<i32>()
+    conns.for_each { fd, c =>
+        match c.mode {
+            .Subscribed { session_filter } => {
+                if session_filter.is_empty() || session_filter == ev.session {
+                    fds.push(fd)
+                }
+            },
+            _ => (),
+        }
+    }
+    if fds.len() == 0 {
+        return
+    }
+    let line = encode_server_line(ServerMsg {
+        ok: true,
+        kind: "event",
+        event: ev.event.clone(),
+        name: ev.session.clone(),
+        state: ev.state.clone(),
+        block_reason: ev.block_reason.clone(),
+        exit_code: ev.exit_code,
+        text: ev.detail.clone(),
+    })
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let .Some(c) = conns.remove(fd) else { continue }
+        push_str_bytes(mut c.outbox, line)
+        if flush_conn(mut poll, fd, mut c) {
+            conns.insert(fd, move c)
+        } else {
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            close_sock_fd(fd)
+        }
+    }
+}
+
+/// Wakes any `Waiting` client whose condition (or `--output` match) is satisfied by `state`
+/// (or whose deadline passed).
+priv fn wake_waiters_for(
+    mut conns: Map<i32, ClientConn>,
+    mut poll: std.sys.Poller,
+    session_name: str,
+    state: AgentState,
+    block_reason: BlockReason,
+    exit_code: i64,
+    plain_text: str,
+    preview: str,
+    now_ns: u64,
+    session_gone: bool,
+) needs { std.sys.Poll, std.sys.Net } {
+    let ready_fds = Vec.new<(i32, bool)>()
+    conns.for_each { fd, c =>
+        match c.mode {
+            .Waiting { session_name: target_name, target, output_match, deadline_ns } => {
+                if target_name == session_name {
+                    let timed_out = deadline_ns > 0 && now_ns >= deadline_ns
+                    let matched = if !output_match.is_empty() {
+                        state == AgentState.Exited || plain_text.contains(output_match)
+                    } else {
+                        wait_satisfied(target, state)
+                    }
+                    if session_gone || matched || timed_out {
+                        ready_fds.push((fd, timed_out && !session_gone && !matched))
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    for i in 0..ready_fds.len() {
+        let (fd, timed_out) = ready_fds[i]
+        let .Some(c) = conns.remove(fd) else { continue }
+        let msg = if timed_out {
+            ServerMsg {
+                ok: false,
+                kind: "wait_timeout",
+                error: "wait timed out",
+                name: session_name.clone(),
+                state: state.label(),
+                block_reason: block_reason.label(),
+                exit_code: exit_code,
+                text: preview.clone(),
+            }
+        } else {
+            ServerMsg {
+                ok: true,
+                kind: "wait_done",
+                name: session_name.clone(),
+                state: if session_gone { "exited" } else { state.label() },
+                block_reason: block_reason.label(),
+                exit_code: exit_code,
+                text: preview.clone(),
+            }
+        }
+        c.mode = .Rpc
+        queue_msg(mut c, msg)
+        if flush_conn(mut poll, fd, mut c) {
+            conns.insert(fd, move c)
+        } else {
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            close_sock_fd(fd)
+        }
+    }
+}
+
+/// Refreshes a session's `AgentState` from PTY exit status, line mode, OSC 133 phase, and screen tail.
+priv fn refresh_session(
+    mut s: Session,
+    now_ns: u64,
+    mut poll: std.sys.Poller,
+    mut conns: Map<i32, ClientConn>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Net } {
+    let prev_state = s.machine.state
+    let prev_reason = s.machine.block_reason
+    let is_pw = false
+    let just_exited = false
+
+    // Check child exit & line mode while PTY handle is live
+    let handle = std.mem.replace(mut s.pty_handle, .None)
+    match move handle {
+        .Some(p) => {
+            let p_mut = move p
+            if pty.Pty.try_wait(mut p_mut) is .Some(st) {
+                s.exit_code = exit_code_of(st)
+                just_exited = true
+                if s.pty_fd >= 0 {
+                    std.sys.Poll.deregister(mut poll, s.pty_fd) ?? ()
+                    s.pty_fd = -1
+                }
+                let _ = pty.Pty.close(move p_mut)
+            } else if pty.Pty.is_eof(p_mut) {
+                if s.pty_fd >= 0 {
+                    std.sys.Poll.deregister(mut poll, s.pty_fd) ?? ()
+                    s.pty_fd = -1
+                }
+                let st = pty.Pty.close(move p_mut)
+                s.exit_code = exit_code_of(st)
+                just_exited = true
+            } else {
+                is_pw = pty.LineMode.is_password_prompt(pty.Pty.line_mode(p_mut))
+                put_pty_back(mut s.pty_handle, move p_mut)
+            }
+        },
+        .None => (),
+    }
+
+    let exited = s.pty_handle is .None
+    let quiet_ms = if now_ns >= s.last_output_ns { (now_ns - s.last_output_ns) / 1_000_000 } else { 0 }
+    let plain = s.term.format_plain(0)
+    let hint = detect_prompt_hint(plain)
+    let (next_state, next_reason) = classify_activity(ActivityInput {
+        exited: exited,
+        is_password_mode: is_pw,
+        shell_phase: s.shell_phase,
+        has_output: s.has_output,
+        quiet_ms: quiet_ms,
+        prompt_hint: hint,
+    })
+
+    if just_exited || next_state != prev_state || next_reason != prev_reason {
+        let ev: MachineEvent = match next_state {
+            .Exited => .ProcessExited,
+            .Blocked => if next_reason == BlockReason.PasswordPrompt { .QuietPassword } else { .QuietApproval },
+            .Idle => .QuietIdle,
+            _ => .OutputBurst,
+        }
+        s.machine = step_machine(s.machine, ev)
+        s.machine = SessionMachine { state: next_state, block_reason: next_reason, ..s.machine }
+        let preview = last_non_empty_line(plain)
+
+        if just_exited {
+            broadcast_attached(mut conns, mut poll, s.name, ServerMsg {
+                ok: true,
+                kind: "exited",
+                name: s.name.clone(),
+                state: "exited",
+                exit_code: s.exit_code,
+            })
+            broadcast_event(mut conns, mut poll, EventPayload {
+                event: "exited", session: s.name.clone(), state: "exited", exit_code: s.exit_code, detail: preview.clone(),
+            })
+        } else {
+            broadcast_attached(mut conns, mut poll, s.name, ServerMsg {
+                ok: true,
+                kind: "state",
+                name: s.name.clone(),
+                state: next_state.label(),
+                block_reason: next_reason.label(),
+            })
+            broadcast_event(mut conns, mut poll, EventPayload {
+                event: "state", session: s.name.clone(), state: next_state.label(), block_reason: next_reason.label(), exit_code: s.exit_code, detail: preview.clone(),
+            })
+        }
+        let scroll_plain = s.term.format_plain(200)
+        wake_waiters_for(mut conns, mut poll, s.name, next_state, next_reason, s.exit_code, scroll_plain, preview, now_ns, false)
+    } else {
+        // Still check wait timeouts / --output matches / already-satisfied waiters on tick
+        let preview = last_non_empty_line(plain)
+        let scroll_plain = s.term.format_plain(200)
+        wake_waiters_for(mut conns, mut poll, s.name, s.machine.state, s.machine.block_reason, s.exit_code, scroll_plain, preview, now_ns, false)
+    }
+}
+
+/// Drains available non-blocking bytes from a session's PTY, feeds `vt.Terminal`, replies to VT
+/// queries (e.g. DSR), and broadcasts raw output to all attached clients.
+priv fn drain_pty_session(
+    mut s: Session,
+    now_ns: u64,
+    mut poll: std.sys.Poller,
+    mut conns: Map<i32, ClientConn>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let hit_eof = false
+
+    let handle = std.mem.replace(mut s.pty_handle, .None)
+    match move handle {
+        .Some(p) => {
+            let p_mut = move p
+            // Read up to 8 chunks per poll turn so one noisy agent cannot starve other sessions
+            for _ in 0..8u64 {
+                let prev_len = chunk.len()
+                let got: Result<u64, std.sys.IoError> = try pty.Pty.read_within(mut p_mut, mut chunk, std.time.millis(0))
+                match got {
+                    .Ok(n) => {
+                        if n == 0 {
+                            hit_eof = true
+                            break
+                        }
+                        if chunk.len() == prev_len || chunk.len() >= 65536 {
+                            break
+                        }
+                    },
+                    .Err(e) => {
+                        if e.kind is .TimedOut | .WouldBlock {
+                            break
+                        }
+                        hit_eof = true
+                        break
+                    },
+                }
+            }
+
+            if chunk.len() > 0 {
+                let raw_view = chunk.view_of()
+                s.term.feed(raw_view)
+                s.total_bytes += chunk.len()
+                s.last_output_ns = now_ns
+                s.has_output = true
+                if s.machine.state != AgentState.Exited {
+                    s.machine = step_machine(s.machine, .OutputBurst)
+                }
+
+                // Process VT events (OSC 133 prompt marks + terminal queries like DSR)
+                let evs = Vec.new<vt.Event>()
+                s.term.drain_events(mut evs)
+                for i in 0..evs.len() {
+                    match evs[i] {
+                        .PromptMark(pe) => {
+                            match pe {
+                                .PromptStart | .CommandStart => s.shell_phase = .AtPrompt,
+                                .CommandExecuted => s.shell_phase = .RunningCommand,
+                                .CommandEnd { .. } => s.shell_phase = .AtPrompt,
+                            }
+                        },
+                        .Reply(reply_bytes) => {
+                            pty.Pty.write_all(mut p_mut, reply_bytes.view_of()) ?? ()
+                        },
+                        _ => (),
+                    }
+                }
+
+                // Stream raw PTY bytes to attached clients
+                let b64 = b64_encode(chunk.view_of())
+                broadcast_attached(mut conns, mut poll, s.name, ServerMsg {
+                    ok: true,
+                    kind: "output",
+                    name: s.name.clone(),
+                    data_b64: b64,
+                })
+            }
+
+            if hit_eof {
+                if s.pty_fd >= 0 {
+                    std.sys.Poll.deregister(mut poll, s.pty_fd) ?? ()
+                    s.pty_fd = -1
+                }
+                let st = pty.Pty.close(move p_mut)
+                s.exit_code = exit_code_of(st)
+            } else {
+                put_pty_back(mut s.pty_handle, move p_mut)
+            }
+        },
+        .None => (),
+    }
+
+    refresh_session(mut s, now_ns, mut poll, mut conns)
+}
+
+/// Decrements attached count on a named session when a client detaches or disconnects.
+priv fn mark_session_detached(mut sessions: Vec<Session>, target_name: str) needs { pty.PtySys, std.os.Libc } {
+    let kept = Vec.new_linear<Session>()
+    while !Vec.is_empty_linear(sessions) {
+        let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
+        if s.name == target_name {
+            s.machine = step_machine(s.machine, .DetachClient)
+        }
+        Vec.push_linear(mut kept, move s)
+    }
+    while !Vec.is_empty_linear(kept) {
+        let s = try { Vec.pop_linear(mut kept)? } catch { std.NotFound {} => break }
+        Vec.push_linear(mut sessions, move s)
+    }
+    drop_empty_sessions(move kept)
+}
+
+priv fn has_session_name(sessions: Vec<Session>, name: str) -> bool {
+    let view_s = Vec.view_linear(sessions)
+    for i in 0..view_s.len() {
+        if view_s[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn auto_session_name(sessions: Vec<Session>, mut counter: u64) -> str {
+    loop {
+        counter += 1
+        let cand = "s-$counter"
+        if !has_session_name(sessions, cand) {
+            return cand
+        }
+    }
+}
+
+/// Handles one decoded `ClientMsg` from client `fd`. Returns `true` if daemon should shut down.
+priv fn handle_client_msg(
+    mut sessions: Vec<Session>,
+    mut conns: Map<i32, ClientConn>,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    mut c: ClientConn,
+    msg: ClientMsg,
+    started_ns: u64,
+    mut next_id: u64,
+) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let now_ns = std.perf.now_ns()
+
+    // Attached-mode frames first
+    if msg.op == "input" {
+        let target_name = match c.mode {
+            .Attached { session_name } => session_name.clone(),
+            _ => msg.name.clone(),
+        }
+        let decoded = try {
+            b64_decode(msg.data_b64)?
+        } catch {
+            std.Malformed { .. } => Vec.new<u8>(),
+        }
+        if decoded.len() > 0 {
+            let kept = Vec.new_linear<Session>()
+            while !Vec.is_empty_linear(sessions) {
+                let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
+                if s.name == target_name {
+                    let handle = std.mem.replace(mut s.pty_handle, .None)
+                    match move handle {
+                        .Some(p) => {
+                            let p_mut = move p
+                            pty.Pty.write_all(mut p_mut, decoded) ?? ()
+                            put_pty_back(mut s.pty_handle, move p_mut)
+                        },
+                        .None => (),
+                    }
+                }
+                Vec.push_linear(mut kept, move s)
+            }
+            while !Vec.is_empty_linear(kept) {
+                let s = try { Vec.pop_linear(mut kept)? } catch { std.NotFound {} => break }
+                Vec.push_linear(mut sessions, move s)
+            }
+            drop_empty_sessions(move kept)
+        }
+        return false
+    }
+
+    if msg.op == "detach" {
+        let detached_name = match c.mode {
+            .Attached { session_name } => session_name.clone(),
+            _ => "",
+        }
+        if !detached_name.is_empty() {
+            mark_session_detached(mut sessions, detached_name)
+            c.mode = .Rpc
+            broadcast_event(mut conns, mut poll, EventPayload { event: "detached", session: detached_name.clone() })
+            queue_msg(mut c, ServerMsg { ok: true, kind: "detached", name: detached_name })
+        } else {
+            queue_msg(mut c, ServerMsg { ok: true, kind: "detached" })
+        }
+        return false
+    }
+
+    if msg.op == "subscribe" {
+        c.mode = .Subscribed { session_filter: msg.name.clone() }
+        queue_msg(mut c, ServerMsg { ok: true, kind: "subscribed", name: msg.name.clone() })
+        return false
+    }
+
+    if msg.op == "ping" {
+        let uptime_ms = if now_ns >= started_ns { (now_ns - started_ns) / 1_000_000 } else { 0 }
+        let view_s = Vec.view_linear(sessions)
+        let count_s = view_s.len()
+        queue_msg(mut c, ServerMsg {
+            ok: true,
+            kind: "pong",
+            version: VEIN_VERSION,
+            pid: std.sys.Process.pid(),
+            uptime_ms: uptime_ms,
+            text: "$count_s",
+        })
+        return false
+    }
+
+    if msg.op == "shutdown" {
+        queue_msg(mut c, ServerMsg { ok: true, kind: "shutdown" })
+        return true
+    }
+
+    if msg.op == "ls" {
+        let list = Vec.new<SessionSummary>()
+        let view_s = Vec.view_linear(sessions)
+        for i in 0..view_s.len() {
+            list.push(session_summary(view_s[i], now_ns))
+        }
+        queue_msg(mut c, ServerMsg { ok: true, kind: "ls", sessions: move list })
+        return false
+    }
+
+    if msg.op == "run" {
+        let name = if msg.name.is_empty() {
+            auto_session_name(sessions, mut next_id)
+        } else {
+            msg.name.clone()
+        }
+        if has_session_name(sessions, name) {
+            queue_msg(mut c, server_err("session '$name' already exists"))
+            return false
+        }
+        let prog = if msg.program.is_empty() { default_shell() } else { msg.program.clone() }
+        let rows: u16 = if msg.rows > 0 { msg.rows } else { 24 }
+        let cols: u16 = if msg.cols > 0 { msg.cols } else { 80 }
+        let cwd = if msg.cwd.is_empty() {
+            std.sys.Fs.resolve(".") ?? "."
+        } else {
+            msg.cwd.clone()
+        }
+        let opts = pty.SpawnOptions {
+            cwd: cwd.clone(),
+            env: .Overlay { set: [("TERM", "xterm-256color"), ("VEIN_SESSION", name.clone())], unset: [] },
+            size: pty.WinSize.new(rows, cols),
+        }
+        let spawned: Result<pty.Pty, std.sys.IoError> = try pty.Pty.spawn(prog, msg.args, opts)
+        match move spawned {
+            .Err(err) => {
+                queue_msg(mut c, server_err("failed to spawn '$prog': ${err.path}"))
+                return false
+            },
+            .Ok(p) => {
+                let pid = pty.ProcessId.raw(pty.Pty.process_id(p))
+                let raw_fd = match pty.Pty.wait_handle(p) {
+                    .PosixFd(rfd) => rfd,
+                    .WindowsPipe(_) => -1,
+                }
+                if raw_fd >= 0 {
+                    let _ = watch_fd(mut poll, raw_fd, TOKEN_PTY_BASE + raw_fd.to_u64(), std.sys.Interest.of(.Readable))
+                }
+                let term = vt.Terminal.new(rows.to_u64(), cols.to_u64())
+                let sess = Session {
+                    name: name.clone(),
+                    program: prog.clone(),
+                    cwd: cwd.clone(),
+                    pid: pid,
+                    rows: rows,
+                    cols: cols,
+                    pty_fd: raw_fd,
+                    pty_handle: .Some(move p),
+                    term: move term,
+                    machine: SessionMachine {},
+                    shell_phase: .Unknown,
+                    exit_code: -1,
+                    created_ns: now_ns,
+                    last_output_ns: now_ns,
+                    has_output: false,
+                    total_bytes: 0,
+                }
+                let summary = session_summary(sess, now_ns)
+                Vec.push_linear(mut sessions, move sess)
+                broadcast_event(mut conns, mut poll, EventPayload {
+                    event: "started", session: name.clone(), state: "starting", detail: prog.clone(),
+                })
+                queue_msg(mut c, ServerMsg {
+                    ok: true,
+                    kind: "started",
+                    name: name,
+                    pid: pid,
+                    state: "starting",
+                    sessions: [summary],
+                })
+                return false
+            },
+        }
+    }
+
+    if msg.op == "read" {
+        let found = false
+        let out_text = ""
+        let st_label = ""
+        let br_label = ""
+        let ec: i64 = -1
+        let view_s = Vec.view_linear(sessions)
+        for i in 0..view_s.len() {
+            if view_s[i].name == msg.name {
+                found = true
+                let raw_text = if msg.raw {
+                    view_s[i].term.format_vt(0)
+                } else {
+                    view_s[i].term.format_plain(500)
+                }
+                out_text = if msg.raw { raw_text } else { tail_lines(raw_text, msg.lines) }
+                st_label = view_s[i].machine.state.label()
+                br_label = view_s[i].machine.block_reason.label()
+                ec = view_s[i].exit_code
+                break
+            }
+        }
+        if !found {
+            queue_msg(mut c, server_err("session '${msg.name}' not found"))
+        } else {
+            queue_msg(mut c, ServerMsg {
+                ok: true,
+                kind: "read",
+                name: msg.name.clone(),
+                state: st_label,
+                block_reason: br_label,
+                exit_code: ec,
+                text: out_text,
+            })
+        }
+        return false
+    }
+
+    if msg.op == "send" {
+        let payload = if !msg.data_b64.is_empty() {
+            try { b64_decode(msg.data_b64)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+        } else {
+            let s = msg.text.clone()
+            if msg.enter {
+                s.push("\r")
+            }
+            std.bytes.of_str(s)
+        }
+        let found = false
+        let write_err = ""
+        let kept = Vec.new_linear<Session>()
+        while !Vec.is_empty_linear(sessions) {
+            let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
+            if s.name == msg.name {
+                found = true
+                let handle = std.mem.replace(mut s.pty_handle, .None)
+                match move handle {
+                    .Some(p) => {
+                        let p_mut = move p
+                        let wr: Result<(), std.sys.IoError> = try pty.Pty.write_all(mut p_mut, payload)
+                        if wr is .Err(_) {
+                            write_err = "failed to write to session PTY"
+                        } else {
+                            s.last_output_ns = now_ns
+                            s.machine = step_machine(s.machine, .OutputBurst)
+                        }
+                        put_pty_back(mut s.pty_handle, move p_mut)
+                    },
+                    .None => write_err = "session '${msg.name}' has already exited",
+                }
+            }
+            Vec.push_linear(mut kept, move s)
+        }
+        while !Vec.is_empty_linear(kept) {
+            let s = try { Vec.pop_linear(mut kept)? } catch { std.NotFound {} => break }
+            Vec.push_linear(mut sessions, move s)
+        }
+        drop_empty_sessions(move kept)
+
+        if !found {
+            queue_msg(mut c, server_err("session '${msg.name}' not found"))
+        } else if !write_err.is_empty() {
+            queue_msg(mut c, server_err(write_err))
+        } else {
+            queue_msg(mut c, ServerMsg { ok: true, kind: "sent", name: msg.name.clone() })
+        }
+        return false
+    }
+
+    if msg.op == "resize" {
+        let target_name = if !msg.name.is_empty() {
+            msg.name.clone()
+        } else {
+            match c.mode {
+                .Attached { session_name } => session_name.clone(),
+                _ => "",
+            }
+        }
+        let rows: u16 = if msg.rows > 0 { msg.rows } else { 24 }
+        let cols: u16 = if msg.cols > 0 { msg.cols } else { 80 }
+        let found = false
+        let kept = Vec.new_linear<Session>()
+        while !Vec.is_empty_linear(sessions) {
+            let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
+            if s.name == target_name {
+                found = true
+                s.rows = rows
+                s.cols = cols
+                s.term.resize(rows.to_u64(), cols.to_u64())
+                let handle = std.mem.replace(mut s.pty_handle, .None)
+                match move handle {
+                    .Some(p) => {
+                        pty.Pty.resize(p, pty.WinSize.new(rows, cols)) ?? ()
+                        put_pty_back(mut s.pty_handle, move p)
+                    },
+                    .None => (),
+                }
+            }
+            Vec.push_linear(mut kept, move s)
+        }
+        while !Vec.is_empty_linear(kept) {
+            let s = try { Vec.pop_linear(mut kept)? } catch { std.NotFound {} => break }
+            Vec.push_linear(mut sessions, move s)
+        }
+        drop_empty_sessions(move kept)
+        if !(c.mode is .Attached { .. }) {
+            if found {
+                queue_msg(mut c, ServerMsg { ok: true, kind: "resized", name: target_name })
+            } else {
+                queue_msg(mut c, server_err("session '$target_name' not found"))
+            }
+        }
+        return false
+    }
+
+    if msg.op == "signal" {
+        let sig = parse_signal(msg.signal)
+        let found = false
+        let kept = Vec.new_linear<Session>()
+        while !Vec.is_empty_linear(sessions) {
+            let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
+            if s.name == msg.name {
+                found = true
+                let handle = std.mem.replace(mut s.pty_handle, .None)
+                match move handle {
+                    .Some(p) => {
+                        let p_mut = move p
+                        pty.Pty.signal(mut p_mut, sig) ?? ()
+                        put_pty_back(mut s.pty_handle, move p_mut)
+                    },
+                    .None => (),
+                }
+            }
+            Vec.push_linear(mut kept, move s)
+        }
+        while !Vec.is_empty_linear(kept) {
+            let s = try { Vec.pop_linear(mut kept)? } catch { std.NotFound {} => break }
+            Vec.push_linear(mut sessions, move s)
+        }
+        drop_empty_sessions(move kept)
+        if found {
+            queue_msg(mut c, ServerMsg { ok: true, kind: "signaled", name: msg.name.clone() })
+        } else {
+            queue_msg(mut c, server_err("session '${msg.name}' not found"))
+        }
+        return false
+    }
+
+    if msg.op == "kill" {
+        let killed: u64 = 0
+        let kept = Vec.new_linear<Session>()
+        let killed_names = Vec.new<str>()
+        while !Vec.is_empty_linear(sessions) {
+            let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
+            if msg.all || s.name == msg.name {
+                killed_names.push(s.name.clone())
+                close_session(move s, true, mut poll)
+                killed += 1
+            } else {
+                Vec.push_linear(mut kept, move s)
+            }
+        }
+        while !Vec.is_empty_linear(kept) {
+            let s = try { Vec.pop_linear(mut kept)? } catch { std.NotFound {} => break }
+            Vec.push_linear(mut sessions, move s)
+        }
+        drop_empty_sessions(move kept)
+
+        for i in 0..killed_names.len() {
+            let kn = killed_names[i]
+            broadcast_attached(mut conns, mut poll, kn, ServerMsg {
+                ok: true,
+                kind: "exited",
+                name: kn.clone(),
+                state: "exited",
+                exit_code: -1,
+            })
+            broadcast_event(mut conns, mut poll, EventPayload { event: "killed", session: kn.clone(), state: "exited" })
+            wake_waiters_for(mut conns, mut poll, kn, .Exited, .None, -1, "", "", now_ns, true)
+        }
+
+        if killed == 0 && !msg.all {
+            queue_msg(mut c, server_err("session '${msg.name}' not found"))
+        } else {
+            queue_msg(mut c, ServerMsg { ok: true, kind: "killed", name: msg.name.clone(), text: "$killed" })
+        }
+        return false
+    }
+
+    if msg.op == "wait" {
+        let .Some(target) = parse_wait_target(msg.until) else {
+            queue_msg(mut c, server_err("invalid --until target '${msg.until}' (use blocked|idle|ready|exited)"))
+            return false
+        }
+        let found = false
+        let cur_state = AgentState.Starting
+        let cur_reason = BlockReason.None
+        let cur_ec: i64 = -1
+        let cur_plain = ""
+        let cur_preview = ""
+        let view_s = Vec.view_linear(sessions)
+        for i in 0..view_s.len() {
+            if view_s[i].name == msg.name {
+                found = true
+                cur_state = view_s[i].machine.state
+                cur_reason = view_s[i].machine.block_reason
+                cur_ec = view_s[i].exit_code
+                cur_plain = view_s[i].term.format_plain(200)
+                cur_preview = last_non_empty_line(cur_plain)
+                break
+            }
+        }
+        if !found {
+            queue_msg(mut c, server_err("session '${msg.name}' not found"))
+            return false
+        }
+        let already_matched = if !msg.output_match.is_empty() {
+            cur_state == AgentState.Exited || cur_plain.contains(msg.output_match)
+        } else {
+            wait_satisfied(target, cur_state)
+        }
+        if already_matched {
+            queue_msg(mut c, ServerMsg {
+                ok: true,
+                kind: "wait_done",
+                name: msg.name.clone(),
+                state: cur_state.label(),
+                block_reason: cur_reason.label(),
+                exit_code: cur_ec,
+                text: cur_preview,
+            })
+        } else {
+            let deadline_ns: u64 = if msg.timeout_ms > 0 { now_ns + msg.timeout_ms * 1_000_000 } else { 0 }
+            c.mode = .Waiting {
+                session_name: msg.name.clone(),
+                target: target,
+                output_match: msg.output_match.clone(),
+                deadline_ns: deadline_ns,
+            }
+        }
+        return false
+    }
+
+    if msg.op == "attach" {
+        let found = false
+        let snap_b64 = ""
+        let st_label = ""
+        let br_label = ""
+        let ec: i64 = -1
+        let kept = Vec.new_linear<Session>()
+        while !Vec.is_empty_linear(sessions) {
+            let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
+            if s.name == msg.name {
+                found = true
+                if msg.rows > 0 && msg.cols > 0 {
+                    s.rows = msg.rows
+                    s.cols = msg.cols
+                    s.term.resize(msg.rows.to_u64(), msg.cols.to_u64())
+                    let handle = std.mem.replace(mut s.pty_handle, .None)
+                    match move handle {
+                        .Some(p) => {
+                            pty.Pty.resize(p, pty.WinSize.new(msg.rows, msg.cols)) ?? ()
+                            put_pty_back(mut s.pty_handle, move p)
+                        },
+                        .None => (),
+                    }
+                }
+                s.machine = step_machine(s.machine, .AttachClient)
+                let snap = s.term.format_vt(0)
+                snap_b64 = b64_encode(std.bytes.of_str(snap))
+                st_label = s.machine.state.label()
+                br_label = s.machine.block_reason.label()
+                ec = s.exit_code
+            }
+            Vec.push_linear(mut kept, move s)
+        }
+        while !Vec.is_empty_linear(kept) {
+            let s = try { Vec.pop_linear(mut kept)? } catch { std.NotFound {} => break }
+            Vec.push_linear(mut sessions, move s)
+        }
+        drop_empty_sessions(move kept)
+
+        if !found {
+            queue_msg(mut c, server_err("session '${msg.name}' not found"))
+            return false
+        }
+        c.mode = .Attached { session_name: msg.name.clone() }
+        broadcast_event(mut conns, mut poll, EventPayload {
+            event: "attached", session: msg.name.clone(), state: st_label.clone(), block_reason: br_label.clone(), exit_code: ec,
+        })
+        queue_msg(mut c, ServerMsg {
+            ok: true,
+            kind: "attached",
+            name: msg.name.clone(),
+            state: st_label,
+            block_reason: br_label,
+            exit_code: ec,
+            data_b64: snap_b64,
+        })
+        return false
+    }
+
+    queue_msg(mut c, server_err("unknown op '${msg.op}'"))
+    false
+}
+
+/// Processes all complete NDJSON lines in `c.inbox`. Returns `true` if daemon shutdown requested.
+priv fn process_client_inbox(
+    mut sessions: Vec<Session>,
+    mut conns: Map<i32, ClientConn>,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    mut c: ClientConn,
+    started_ns: u64,
+    mut next_id: u64,
+) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let want_shutdown = false
+    let n = c.inbox.len()
+    let rest = loop (at: u64 = 0) {
+        let nl = std.bytes.find_byte(c.inbox, at, n, '\n')
+        if nl == n {
+            break at
+        }
+        let span = std.bytes.Span { off: at.to_u32(), len: (nl - at).to_u32() }
+        let line_opt: Option<str> = try {
+            .Some(std.bytes.to_str(c.inbox.view_span(span))?.trim())
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if line_opt is .Some(line) && !line.is_empty() {
+            let parsed: Result<ClientMsg, std.json.Bad> = try decode_client_line(line)
+            match parsed {
+                .Ok(req) => {
+                    if handle_client_msg(mut sessions, mut conns, mut poll, fd, mut c, req, started_ns, mut next_id) {
+                        want_shutdown = true
+                    }
+                },
+                .Err(_) => queue_msg(mut c, server_err("malformed JSON request")),
+            }
+        }
+        continue(nl + 1)
+    }
+    c.inbox.consume(rest)
+    want_shutdown
+}
+
+/// Removes a stale socket file if nothing is listening on it; fails if a live daemon owns it.
+priv fn prepare_socket_path(sock_path: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let dir = parent_dir(sock_path)
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let exists = std.sys.Fs.exists(sock_path) ?? false
+    if exists {
+        let probe: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(sock_path)
+        match move probe {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                fail std.sys.io(std.sys.IoKind.Exists, sock_path)
+            },
+            .Err(_) => {
+                std.sys.Fs.remove(sock_path) ?? ()
+            },
+        }
+    }
+}
+
+/// Runs the foreground Vein daemon bound to `sock_path` until `shutdown`, `SIGTERM`, or `SIGINT`.
+pub fn run_daemon(sock_path: str) -> u8
+    needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    std.sys.Process.ignore_sigpipe()
+    let prep: Result<(), std.sys.IoError> = try prepare_socket_path(sock_path)
+    if prep is .Err(e) {
+        if e.kind is .Exists {
+            std.sys.Stdio.eprintln("vein daemon: already listening on $sock_path")
+        } else {
+            std.sys.Stdio.eprintln("vein daemon: failed to prepare socket $sock_path")
+        }
+        return 1
+    }
+
+    let listener_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.listen_with_mode(sock_path, 64, 0o600)
+    let .Ok(listener_fd) = move listener_res else {
+        std.sys.Stdio.eprintln("vein daemon: failed to bind unix socket $sock_path")
+        return 1
+    }
+    if (try std.sys.Net.set_nonblocking(listener_fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move listener_fd)
+        std.sys.Fs.remove(sock_path) ?? ()
+        return 1
+    }
+    let raw_listener = std.os.into_raw(move listener_fd)
+
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let .Ok(poll) = move poll_res else {
+        close_sock_fd(raw_listener)
+        std.sys.Fs.remove(sock_path) ?? ()
+        return 1
+    }
+    let _ = watch_fd(mut poll, raw_listener, TOKEN_LISTENER, std.sys.Interest.of(.Readable))
+
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([.Term, .Int])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if sig_watcher_opt is .Some(sw) {
+        if std.sys.Signals.poll_fd(sw) is .Some(bfd) {
+            let _ = watch_fd(mut poll, bfd.raw_fd(), TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
+        }
+    }
+
+    let started_ns = std.perf.now_ns()
+    let next_id: u64 = 0
+    let sessions = Vec.new_linear<Session>()
+    let conns = Map.new<i32, ClientConn>()
+    let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let running = true
+
+    while running {
+        let wait_res: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut ready, .Some(100_000_000))
+        if wait_res is .Err(e) {
+            if !(e.kind is .Other(code) && code == std.os.EINTR) {
+                break
+            }
+            ready.clear()
+        }
+
+        let now_ns = std.perf.now_ns()
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            let tok = ev.token.raw
+            if tok == TOKEN_LISTENER {
+                // Accept all queued Unix socket clients
+                loop {
+                    let l = std.os.from_raw(raw_listener)
+                    let acc: Option<std.os.Fd> = try {
+                        .Some(std.sys.Net.accept_nonblocking(l)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    let _ = std.os.into_raw(move l)
+                    match move acc {
+                        .None => break,
+                        .Some(cli) => {
+                            let cfd = std.os.into_raw(move cli)
+                            if watch_client(mut poll, cfd, false) {
+                                conns.insert(cfd, ClientConn.new())
+                            } else {
+                                close_sock_fd(cfd)
+                            }
+                        },
+                    }
+                }
+            } else if tok == TOKEN_SIGNAL {
+                if sig_watcher_opt is .Some(sw) {
+                    while (try { std.sys.Signals.try_recv(sw)? } catch { std.sys.IoError { .. } => .None }) is .Some(_) {
+                        running = false
+                    }
+                }
+            } else if tok >= TOKEN_PTY_BASE {
+                let target_pfd = (tok - TOKEN_PTY_BASE).to_i32()
+                let kept = Vec.new_linear<Session>()
+                while !Vec.is_empty_linear(sessions) {
+                    let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
+                    if s.pty_fd == target_pfd {
+                        drain_pty_session(mut s, now_ns, mut poll, mut conns)
+                    }
+                    Vec.push_linear(mut kept, move s)
+                }
+                while !Vec.is_empty_linear(kept) {
+                    let s = try { Vec.pop_linear(mut kept)? } catch { std.NotFound {} => break }
+                    Vec.push_linear(mut sessions, move s)
+                }
+                drop_empty_sessions(move kept)
+            } else if tok >= TOKEN_CLIENT_BASE {
+                let cfd = (tok - TOKEN_CLIENT_BASE).to_i32()
+                let .Some(c) = conns.remove(cfd) else { continue }
+                let still_open = true
+                if ev.readable {
+                    match sock_read_some(cfd, mut c.inbox) {
+                        .Moved(_) => {
+                            if process_client_inbox(mut sessions, mut conns, mut poll, cfd, mut c, started_ns, mut next_id) {
+                                running = false
+                            }
+                            still_open = flush_conn(mut poll, cfd, mut c)
+                        },
+                        .Blocked => {
+                            still_open = flush_conn(mut poll, cfd, mut c)
+                        },
+                        _ => still_open = false,
+                    }
+                } else if ev.writable {
+                    still_open = flush_conn(mut poll, cfd, mut c)
+                }
+                if ev.hangup || ev.error {
+                    still_open = false
+                }
+                if still_open {
+                    conns.insert(cfd, move c)
+                } else {
+                    match c.mode {
+                        .Attached { session_name } => mark_session_detached(mut sessions, session_name),
+                        _ => (),
+                    }
+                    std.sys.Poll.deregister(mut poll, cfd) ?? ()
+                    close_sock_fd(cfd)
+                }
+            }
+        }
+
+        // Periodic tick: reap exited children, refresh agent activity states, wake timed-out waiters
+        let tick_ns = std.perf.now_ns()
+        let kept = Vec.new_linear<Session>()
+        while !Vec.is_empty_linear(sessions) {
+            let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
+            refresh_session(mut s, tick_ns, mut poll, mut conns)
+            Vec.push_linear(mut kept, move s)
+        }
+        while !Vec.is_empty_linear(kept) {
+            let s = try { Vec.pop_linear(mut kept)? } catch { std.NotFound {} => break }
+            Vec.push_linear(mut sessions, move s)
+        }
+        drop_empty_sessions(move kept)
+    }
+
+    // Graceful cleanup: close all sessions, client sockets, signal watcher, poller, and socket path
+    Vec.drain_with(move sessions) { move s => close_session(move s, true, mut poll) }
+    conns.for_each { cfd, _ =>
+        std.sys.Poll.deregister(mut poll, cfd) ?? ()
+        close_sock_fd(cfd)
+    }
+    match move sig_watcher_opt {
+        .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+        .None => (),
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    close_sock_fd(raw_listener)
+    std.sys.Fs.remove(sock_path) ?? ()
+    0
+}

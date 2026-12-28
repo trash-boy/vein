@@ -1,0 +1,306 @@
+/// NDJSON IPC protocol over Vein's owner-only Unix domain socket (`namespace vein`).
+namespace vein
+
+pub const VEIN_VERSION: str = "0.1.0"
+
+/// Snapshot summary of a single managed session returned by `ls`, `run`, and `wait`.
+@derive(std.Json, Eq, Show)
+pub struct SessionSummary {
+    pub name: str = "",
+    pub program: str = "",
+    pub cwd: str = "",
+    pub pid: u32 = 0,
+    pub rows: u16 = 24,
+    pub cols: u16 = 80,
+    pub state: str = "starting",
+    pub block_reason: str = "",
+    pub exit_code: i64 = -1,
+    pub attached: u64 = 0,
+    pub total_bytes: u64 = 0,
+    pub uptime_ms: u64 = 0,
+    pub quiet_ms: u64 = 0,
+    pub preview: str = "",
+    pub title: str = "",
+    pub vt_cwd: str = "",
+}
+
+/// Request / stream frame sent from a client to the Vein daemon (one JSON object per line).
+@derive(std.Json, Show)
+pub struct ClientMsg {
+    pub op: str = "",
+    pub name: str = "",
+    pub program: str = "",
+    pub args: Vec<str> = [],
+    pub cwd: str = "",
+    pub rows: u16 = 24,
+    pub cols: u16 = 80,
+    pub lines: u64 = 50,
+    pub raw: bool = false,
+    pub text: str = "",
+    pub data_b64: str = "",
+    pub enter: bool = true,
+    pub signal: str = "",
+    pub all: bool = false,
+    pub until: str = "ready",
+    pub output_match: str = "",
+    pub timeout_ms: u64 = 0,
+}
+
+/// Response / stream frame sent from the Vein daemon to a client (one JSON object per line).
+@derive(std.Json, Show)
+pub struct ServerMsg {
+    pub ok: bool = true,
+    pub kind: str = "",
+    pub event: str = "",
+    pub error: str = "",
+    pub version: str = "",
+    pub pid: u32 = 0,
+    pub uptime_ms: u64 = 0,
+    pub name: str = "",
+    pub state: str = "",
+    pub block_reason: str = "",
+    pub exit_code: i64 = -1,
+    pub text: str = "",
+    pub data_b64: str = "",
+    pub sessions: Vec<SessionSummary> = [],
+}
+
+/// Constructs an error `ServerMsg`.
+pub fn server_err(msg: str) -> ServerMsg {
+    ServerMsg { ok: false, kind: "error", error: msg.clone() }
+}
+
+/// Encodes a `ClientMsg` as a single newline-terminated JSON line.
+pub fn encode_client_line(msg: ClientMsg) -> str {
+    let s = std.json.encode(msg)
+    s.push("\n")
+    s
+}
+
+/// Encodes a `ServerMsg` as a single newline-terminated JSON line.
+pub fn encode_server_line(msg: ServerMsg) -> str {
+    let s = std.json.encode(msg)
+    s.push("\n")
+    s
+}
+
+/// Decodes a `ClientMsg` from a single JSON line.
+pub fn decode_client_line(line: str) -> ClientMsg fails { std.json.Bad } {
+    std.json.decode<ClientMsg>(line)?
+}
+
+/// Decodes a `ServerMsg` from a single JSON line.
+pub fn decode_server_line(line: str) -> ServerMsg fails { std.json.Bad } {
+    std.json.decode<ServerMsg>(line)?
+}
+
+/// Base64-encodes arbitrary bytes using standard Base64.
+pub fn b64_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// Base64-decodes a standard Base64 string into bytes.
+pub fn b64_decode(text: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?
+}
+
+/// Returns the default Vein state directory (`$VEIN_DIR` or `$HOME/.vein` or `/tmp/vein`).
+pub fn default_vein_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("VEIN_DIR") is .Some(d) {
+        return d
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return "$home/.vein"
+    }
+    "/tmp/vein"
+}
+
+/// Returns the Unix domain socket path (`$VEIN_SOCKET` or `<vein_dir>/vein.sock`).
+pub fn default_socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("VEIN_SOCKET") is .Some(p) {
+        return p
+    }
+    let dir = default_vein_dir()
+    "$dir/vein.sock"
+}
+
+/// Returns the daemon log file path (`<vein_dir>/daemon.log`).
+pub fn default_log_path() -> str needs { std.sys.Env } {
+    let dir = default_vein_dir()
+    "$dir/daemon.log"
+}
+
+/// Extracts the parent directory of a POSIX path, or `""` if none.
+pub fn parent_dir(path: str) -> str {
+    let n = path.len()
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        if path.byte(idx) == '/' {
+            if idx == 0 {
+                return "/"
+            }
+            return path[0..idx].clone()
+        }
+    }
+    ""
+}
+
+/// Returns the default interactive shell (`$SHELL` or `/bin/sh`).
+pub fn default_shell() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("SHELL") is .Some(sh) {
+        return sh
+    }
+    "/bin/sh"
+}
+
+/// Trims trailing blank viewport lines and returns at most the last `max_lines` lines.
+pub fn tail_lines(text: str, max_lines: u64) -> str {
+    let lines = text.lines()
+    let end = lines.len()
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let start = if max_lines > 0 && end > max_lines { end - max_lines } else { 0 }
+    let out = Vec.new<str>()
+    for i in start..end {
+        out.push(lines[i].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Encodes a list of named keys (`enter`, `esc`, `up`, `down`, `left`, `right`, `tab`, `space`,
+/// `backspace`, `home`, `end`, `pgup`, `pgdn`, `del`, `ctrl+c`, `ctrl-d`, or literal text) into
+/// raw terminal byte sequences.
+pub fn encode_key_tokens(tokens: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..tokens.len() {
+        let raw = tokens[i]
+        let k = to_ascii_lower(raw)
+        if k == "enter" || k == "return" || k == "cr" {
+            out.push_byte('\r')
+        } else if k == "lf" || k == "newline" {
+            out.push_byte('\n')
+        } else if k == "tab" {
+            out.push_byte('\t')
+        } else if k == "esc" || k == "escape" {
+            out.push_byte(0x1bu8)
+        } else if k == "space" {
+            out.push_byte(' ')
+        } else if k == "bs" || k == "backspace" || k == "bspace" {
+            out.push_byte(0x7fu8)
+        } else if k == "up" {
+            out.push_str("\x1b[A")
+        } else if k == "down" {
+            out.push_str("\x1b[B")
+        } else if k == "right" {
+            out.push_str("\x1b[C")
+        } else if k == "left" {
+            out.push_str("\x1b[D")
+        } else if k == "home" {
+            out.push_str("\x1b[H")
+        } else if k == "end" {
+            out.push_str("\x1b[F")
+        } else if k == "pgup" || k == "pageup" {
+            out.push_str("\x1b[5~")
+        } else if k == "pgdn" || k == "pagedown" {
+            out.push_str("\x1b[6~")
+        } else if k == "del" || k == "delete" {
+            out.push_str("\x1b[3~")
+        } else if (k.starts_with("ctrl+") || k.starts_with("ctrl-")) && k.len() == 6 {
+            let ch = k.byte(5)
+            if ch >= 'a' && ch <= 'z' {
+                out.push_byte((ch - 'a') + 1u8)
+            } else {
+                out.push_str(raw)
+            }
+        } else if k.starts_with("c-") && k.len() == 3 {
+            let ch = k.byte(2)
+            if ch >= 'a' && ch <= 'z' {
+                out.push_byte((ch - 'a') + 1u8)
+            } else {
+                out.push_str(raw)
+            }
+        } else {
+            out.push_str(raw)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "encode_key_tokens maps named keys, arrows, and ctrl combos accurately" {
+    let seq = encode_key_tokens(["down", "enter", "ctrl+c", "esc", "y", "tab"])
+    assert seq.len() == 8
+    assert seq[0] == 0x1bu8 && seq[1] == '[' && seq[2] == 'B'
+    assert seq[3] == '\r'
+    assert seq[4] == 0x03u8
+    assert seq[5] == 0x1bu8
+    assert seq[6] == 'y'
+    assert seq[7] == '\t'
+
+    let combo = encode_key_tokens(["c-d", "Ctrl-L", "space", "bs"])
+    assert combo.len() == 4
+    assert combo[0] == 0x04u8 && combo[1] == 0x0cu8 && combo[2] == ' ' && combo[3] == 0x7fu8
+}
+
+test "proto round-trips ClientMsg and ServerMsg JSON lines" {
+    let req = ClientMsg {
+        op: "run",
+        name: "claude-1",
+        program: "/bin/sh",
+        args: ["-c", "echo hi"],
+        cwd: "/tmp",
+        rows: 30,
+        cols: 120,
+    }
+    let line = encode_client_line(req)
+    assert line.ends_with("\n")
+    let decoded = decode_client_line(line.trim())?
+    assert decoded.op == "run"
+    assert decoded.name == "claude-1"
+    assert decoded.args.len() == 2
+    assert decoded.rows == 30 && decoded.cols == 120
+
+    let summary = SessionSummary {
+        name: "claude-1",
+        program: "/bin/sh",
+        state: "blocked",
+        block_reason: "approval prompt",
+        pid: 4242,
+    }
+    let resp = ServerMsg { ok: true, kind: "ls", sessions: [summary] }
+    let rline = encode_server_line(resp)
+    let rdec = decode_server_line(rline.trim())?
+    assert rdec.ok && rdec.kind == "ls"
+    assert rdec.sessions.len() == 1
+    assert rdec.sessions[0].state == "blocked"
+}
+
+test "base64 and tail_lines helpers behave cleanly" {
+    let raw = std.bytes.of_str("hello\x1b[31mred\x1b[0m\n")
+    let enc = b64_encode(raw)
+    let dec = b64_decode(enc)?
+    assert dec.len() == raw.len()
+    for i in 0..raw.len() {
+        assert dec[i] == raw[i]
+    }
+    assert tail_lines("a\nb\nc\nd\ne", 2) == "d\ne"
+    assert tail_lines("a\nb", 5) == "a\nb"
+    assert parent_dir("/tmp/vein/vein.sock") == "/tmp/vein"
+}

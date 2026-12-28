@@ -1,0 +1,475 @@
+/// Unix socket RPC client, auto-start detached daemon launcher, and raw-TTY interactive `attach`
+/// (`namespace vein`).
+namespace vein
+
+/// Sends one NDJSON `ClientMsg` to the daemon at `sock_path` and reads one NDJSON `ServerMsg`.
+pub fn rpc_call(sock_path: str, req: ClientMsg) -> Result<ServerMsg, str>
+    needs { std.sys.Unix, std.sys.Net }
+{
+    let conn_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(sock_path)
+    let .Ok(fd) = move conn_res else {
+        return .Err("cannot connect to daemon at $sock_path")
+    }
+    let line = encode_client_line(req)
+    let send_res: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, std.bytes.of_str(line))
+    if send_res is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("failed to write request to daemon")
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let reply_opt: Option<str> = loop {
+        let nl = std.bytes.find_byte(buf, 0, buf.len(), '\n')
+        if nl < buf.len() {
+            let span = std.bytes.Span { off: 0u32, len: nl.to_u32() }
+            let txt: Option<str> = try { .Some(std.bytes.to_str(buf.view_span(span))?.trim()) } catch { std.Malformed { .. } => .None }
+            break txt
+        }
+        let rd: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, 8192)
+        match rd {
+            .Ok(n) => {
+                if n == 0 {
+                    break .None
+                }
+            },
+            .Err(e) => {
+                if e.kind is .Other(code) && code == std.os.EINTR {
+                    continue
+                }
+                break .None
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let .Some(reply_line) = reply_opt else {
+        return .Err("daemon closed connection before replying")
+    }
+    try {
+        .Ok(decode_server_line(reply_line)?)
+    } catch {
+        std.json.Bad { .. } => .Err("malformed JSON response from daemon"),
+    }
+}
+
+/// Pings the daemon; returns `Some(ServerMsg)` if alive, `None` otherwise.
+pub fn ping_daemon(sock_path: str) -> Option<ServerMsg> needs { std.sys.Unix, std.sys.Net } {
+    match rpc_call(sock_path, ClientMsg { op: "ping" }) {
+        .Ok(resp) => if resp.ok { .Some(resp) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+/// Ensures the background Vein daemon is running on `sock_path`, spawning a detached copy of the
+/// current `vein` binary if necessary and waiting up to 2.5 seconds for the socket to come up.
+pub fn ensure_daemon(sock_path: str) -> Result<(), str>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env }
+{
+    if ping_daemon(sock_path) is .Some(_) {
+        return .Ok(())
+    }
+    let dir = parent_dir(sock_path)
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) ?? ()
+    }
+    let log_path = default_log_path()
+    let log_dir = parent_dir(log_path)
+    if !log_dir.is_empty() {
+        std.sys.Fs.make_dir_all(log_dir) ?? ()
+    }
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to resolve vein executable path"),
+    }
+    let cmd = std.sys.Command {
+        program: exe,
+        args: ["daemon", "--foreground", "--socket", sock_path.clone()],
+        cwd: "",
+        stdout: .Null,
+        stderr: .File { path: log_path, append: true },
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .File { path: default_log_path(), append: true },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    match move spawned {
+        .Err(_) => return .Err("failed to launch detached vein daemon"),
+        .Ok(child) => {
+            let det = std.sys.IoChild.detach(move child)
+            match move det {
+                .Ok(_) => (),
+                .Err(std.sys.IoDetachError { child: rem, error: _ }) => {
+                    std.sys.IoChild.abort(move rem)
+                    return .Err("failed to detach vein daemon")
+                },
+            }
+        },
+    }
+
+    for _ in 0..100u64 {
+        std.sys.Clock.sleep(std.time.millis(25))
+        if ping_daemon(sock_path) is .Some(_) {
+            return .Ok(())
+        }
+    }
+    .Err("timed out waiting for vein daemon on $sock_path")
+}
+
+/// Queries current terminal dimensions, falling back to 24x80 when not attached to a TTY.
+pub fn current_winsize() -> (u16, u16) needs { std.sys.Tty } {
+    let f = std.os.from_raw(0)
+    let ws: Result<std.sys.Winsize, std.sys.IoError> = try std.sys.Tty.winsize(f)
+    let _ = std.os.into_raw(move f)
+    match ws {
+        .Ok(w) => (if w.rows > 0 { w.rows } else { 24 }, if w.cols > 0 { w.cols } else { 80 }),
+        .Err(_) => (24, 80),
+    }
+}
+
+priv fn restore_stdin_tty(mode: std.sys.TtyMode) needs { std.sys.Tty } {
+    let f = std.os.from_raw(0)
+    std.sys.Tty.restore(f, mode) ?? ()
+    let _ = std.os.into_raw(move f)
+}
+
+/// Filters user keystrokes during live `attach`:
+/// - `Ctrl+\` (`0x1c`) triggers immediate detach.
+/// - `Ctrl+B` (`0x02`) followed by `d` or `q` triggers tmux/herdr-style detach.
+/// Returns `(should_detach, bytes_to_forward)`.
+pub fn filter_attach_input(raw: [u8], mut prefix_ctrl_b: bool) -> (bool, Vec<u8>) {
+    let out = Vec.with_capacity<u8>(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if prefix_ctrl_b {
+            prefix_ctrl_b = false
+            if b == 'd' || b == 'q' || b == 'D' || b == 'Q' {
+                return (true, move out)
+            }
+            out.push(0x02u8)
+            if b == 0x1cu8 {
+                return (true, move out)
+            }
+            out.push(b)
+            continue
+        }
+        if b == 0x1cu8 {
+            return (true, move out)
+        }
+        if b == 0x02u8 {
+            prefix_ctrl_b = true
+            continue
+        }
+        out.push(b)
+    }
+    (false, move out)
+}
+
+/// Interactively attaches the current terminal to a live session in the daemon.
+/// Press `Ctrl+\` or `Ctrl+B d` to detach without stopping the session.
+pub fn attach_session(sock_path: str, name: str) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Tty, std.sys.Stdio, std.os.Libc }
+{
+    let is_tty = std.sys.Stdio.is_tty(0)
+    let (rows, cols) = current_winsize()
+
+    let sock_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(sock_path)
+    let .Ok(sock_fd) = move sock_res else {
+        std.sys.Stdio.eprintln("vein: cannot connect to daemon at $sock_path")
+        return 1
+    }
+
+    let req = encode_client_line(ClientMsg {
+        op: "attach",
+        name: name.clone(),
+        rows: rows,
+        cols: cols,
+    })
+    if (try std.sys.Net.send(sock_fd, std.bytes.of_str(req))) is .Err(_) {
+        std.sys.Net.close_quiet(move sock_fd)
+        std.sys.Stdio.eprintln("vein: failed to send attach request")
+        return 1
+    }
+
+    // Read initial "attached" handshake line
+    let inbox = std.bytes.Bytes.with_capacity(16384)
+    let first_line_opt: Option<str> = loop {
+        let nl = std.bytes.find_byte(inbox, 0, inbox.len(), '\n')
+        if nl < inbox.len() {
+            let span = std.bytes.Span { off: 0u32, len: nl.to_u32() }
+            let line: Option<str> = try { .Some(std.bytes.to_str(inbox.view_span(span))?.trim()) } catch { std.Malformed { .. } => .None }
+            inbox.consume(nl + 1)
+            break line
+        }
+        let rd: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(sock_fd, mut inbox, 8192)
+        match rd {
+            .Ok(n) => if n == 0 {
+                std.sys.Net.close_quiet(move sock_fd)
+                std.sys.Stdio.eprintln("vein: daemon closed connection during attach")
+                return 1
+            },
+            .Err(e) => {
+                if e.kind is .Other(code) && code == std.os.EINTR { continue }
+                std.sys.Net.close_quiet(move sock_fd)
+                std.sys.Stdio.eprintln("vein: read error during attach")
+                return 1
+            },
+        }
+    }
+
+    let .Some(first_line) = first_line_opt else {
+        std.sys.Net.close_quiet(move sock_fd)
+        std.sys.Stdio.eprintln("vein: malformed UTF-8 in attach reply")
+        return 1
+    }
+    let init_msg: Result<ServerMsg, std.json.Bad> = try decode_server_line(first_line)
+    let .Ok(attached) = init_msg else {
+        std.sys.Net.close_quiet(move sock_fd)
+        std.sys.Stdio.eprintln("vein: malformed attach reply")
+        return 1
+    }
+    if !attached.ok {
+        std.sys.Net.close_quiet(move sock_fd)
+        std.sys.Stdio.eprintln("vein: ${attached.error}")
+        return 1
+    }
+
+    let saved_tty: Option<std.sys.TtyMode> = if is_tty {
+        let stdin_fd = std.os.from_raw(0)
+        let raw_res: Result<std.sys.TtyMode, std.sys.IoError> = try std.sys.Tty.raw_mode(stdin_fd)
+        let _ = std.os.into_raw(move stdin_fd)
+        match raw_res {
+            .Ok(m) => .Some(m),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    defer {
+        if saved_tty is .Some(m) {
+            restore_stdin_tty(m)
+        }
+    }
+
+    // Clear screen & replay VT snapshot
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("\x1b[2J\x1b[H")) ?? false
+    if !attached.data_b64.is_empty() {
+        let snap = try { b64_decode(attached.data_b64)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+        if snap.len() > 0 {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(snap) ?? false
+        }
+    }
+
+    if (try std.sys.Net.set_nonblocking(sock_fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move sock_fd)
+        return 1
+    }
+    let raw_sock = std.os.into_raw(move sock_fd)
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let .Ok(poll) = move poll_res else {
+        close_sock_fd(raw_sock)
+        return 1
+    }
+    std.sys.Poll.register(mut poll, raw_sock, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
+    std.sys.Poll.register(mut poll, 0i32, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable)) ?? ()
+
+    let ready = Vec.with_capacity<std.sys.PollEvent>(16)
+    let stdin_buf = std.bytes.Bytes.with_capacity(1024)
+    let prefix_ctrl_b = false
+    let cur_rows = rows
+    let cur_cols = cols
+    let detached = false
+    let session_exited = false
+    let exit_code: i64 = 0
+    let active = true
+
+    while active {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(100_000_000)) ?? 0
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == 2 && ev.readable {
+                stdin_buf.clear()
+                let stdin_f = std.os.from_raw(0)
+                let rd: Result<u64, std.os.Errno> = try stdin_buf.read_from_fd_upto(stdin_f, 1024)
+                let _ = std.os.into_raw(move stdin_f)
+                match rd {
+                    .Ok(n) => {
+                        if n == 0 {
+                            detached = true
+                            active = false
+                        } else {
+                            let (want_det, forward) = filter_attach_input(stdin_buf.view_of(), mut prefix_ctrl_b)
+                            if forward.len() > 0 {
+                                let frame = encode_client_line(ClientMsg {
+                                    op: "input",
+                                    data_b64: b64_encode(forward),
+                                })
+                                let sf = std.os.from_raw(raw_sock)
+                                std.sys.Net.send(sf, std.bytes.of_str(frame)) ?? ()
+                                let _ = std.os.into_raw(move sf)
+                            }
+                            if want_det {
+                                let dframe = encode_client_line(ClientMsg { op: "detach" })
+                                let sf = std.os.from_raw(raw_sock)
+                                std.sys.Net.send(sf, std.bytes.of_str(dframe)) ?? ()
+                                let _ = std.os.into_raw(move sf)
+                                detached = true
+                                active = false
+                            }
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            } else if ev.token.raw == 1 {
+                if ev.readable {
+                    let sf = std.os.from_raw(raw_sock)
+                    let rd: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(sf, mut inbox, 16384)
+                    let _ = std.os.into_raw(move sf)
+                    match rd {
+                        .Ok(n) => if n == 0 { active = false },
+                        .Err(e) => if !(e.kind is .WouldBlock) { active = false },
+                    }
+                    // Drain all complete server frames
+                    let total = inbox.len()
+                    let consumed = loop (at: u64 = 0) {
+                        let nl = std.bytes.find_byte(inbox, at, total, '\n')
+                        if nl == total { break at }
+                        let span = std.bytes.Span { off: at.to_u32(), len: (nl - at).to_u32() }
+                        let line_opt: Option<str> = try { .Some(std.bytes.to_str(inbox.view_span(span))?.trim()) } catch { std.Malformed { .. } => .None }
+                        if line_opt is .Some(line) && !line.is_empty() {
+                            if (try decode_server_line(line)) is .Ok(sm) {
+                                if sm.kind == "output" && !sm.data_b64.is_empty() {
+                                    let bytes = try { b64_decode(sm.data_b64)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+                                    if bytes.len() > 0 {
+                                        let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes) ?? false
+                                    }
+                                } else if sm.kind == "exited" {
+                                    session_exited = true
+                                    exit_code = sm.exit_code
+                                    active = false
+                                } else if sm.kind == "detached" {
+                                    detached = true
+                                    active = false
+                                }
+                            }
+                        }
+                        continue(nl + 1)
+                    }
+                    inbox.consume(consumed)
+                }
+                if ev.hangup || ev.error {
+                    active = false
+                }
+            }
+        }
+
+        // Check live terminal resize
+        if active && is_tty {
+            let (nr, nc) = current_winsize()
+            if nr != cur_rows || nc != cur_cols {
+                cur_rows = nr
+                cur_cols = nc
+                let rframe = encode_client_line(ClientMsg { op: "resize", rows: nr, cols: nc })
+                let sf = std.os.from_raw(raw_sock)
+                std.sys.Net.send(sf, std.bytes.of_str(rframe)) ?? ()
+                let _ = std.os.into_raw(move sf)
+            }
+        }
+    }
+
+    std.sys.Poll.close(mut poll) ?? ()
+    close_sock_fd(raw_sock)
+
+    if saved_tty is .Some(m) {
+        restore_stdin_tty(m)
+        saved_tty = .None
+    }
+    if detached {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("\r\n[vein] detached from '$name' (still running in background)\n")) ?? false
+    } else if session_exited {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("\r\n[vein] session '$name' exited (code $exit_code)\n")) ?? false
+    }
+    0
+}
+
+/// Streams real-time lifecycle events from the daemon as NDJSON lines (`vein events`).
+/// If `max_count > 0`, exits cleanly after printing `max_count` events.
+pub fn stream_events(sock_path: str, session_filter: str, max_count: u64) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio }
+{
+    let conn_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(sock_path)
+    let .Ok(fd) = move conn_res else {
+        std.sys.Stdio.eprintln("vein events: cannot connect to daemon at $sock_path")
+        return 1
+    }
+    let req = encode_client_line(ClientMsg { op: "subscribe", name: session_filter.clone() })
+    if (try std.sys.Net.send(fd, std.bytes.of_str(req))) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        std.sys.Stdio.eprintln("vein events: failed to subscribe")
+        return 1
+    }
+
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let seen: u64 = 0
+    let done = false
+    while !done {
+        let rd: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut inbox, 8192)
+        match rd {
+            .Ok(n) => if n == 0 { break },
+            .Err(e) => {
+                if e.kind is .Other(code) && code == std.os.EINTR { continue }
+                break
+            },
+        }
+        let total = inbox.len()
+        let consumed = loop (at: u64 = 0) {
+            let nl = std.bytes.find_byte(inbox, at, total, '\n')
+            if nl == total { break at }
+            let span = std.bytes.Span { off: at.to_u32(), len: (nl - at).to_u32() }
+            let line_opt: Option<str> = try { .Some(std.bytes.to_str(inbox.view_span(span))?.trim()) } catch { std.Malformed { .. } => .None }
+            if line_opt is .Some(line) && !line.is_empty() {
+                if (try decode_server_line(line)) is .Ok(sm) {
+                    if sm.kind == "event" {
+                        let out = "$line\n"
+                        let ok = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(out)) ?? false
+                        if !ok {
+                            done = true
+                            break nl + 1
+                        }
+                        seen += 1
+                        if max_count > 0 && seen >= max_count {
+                            done = true
+                            break nl + 1
+                        }
+                    }
+                }
+            }
+            continue(nl + 1)
+        }
+        inbox.consume(consumed)
+    }
+    std.sys.Net.close_quiet(move fd)
+    0
+}
+
+test "filter_attach_input detects Ctrl+\\ and Ctrl+B d/q while passing normal bytes" {
+    let p = false
+    let (det1, out1) = filter_attach_input(std.bytes.of_str("ls -la\r"), mut p)
+    assert !det1 && !p && out1.len() == 7
+
+    let (det2, out2) = filter_attach_input([65u8, 0x1cu8, 66u8], mut p)
+    assert det2 && out2.len() == 1 && out2[0] == 65u8
+
+    let (det3, out3) = filter_attach_input([0x02u8], mut p)
+    assert !det3 && p && out3.len() == 0
+    let (det4, out4) = filter_attach_input(['d'], mut p)
+    assert det4 && !p && out4.len() == 0
+
+    // Ctrl+B followed by 'x' forwards both bytes transparently
+    let (det5, out5) = filter_attach_input([0x02u8, 'x'], mut p)
+    assert !det5 && !p && out5.len() == 2 && out5[0] == 0x02u8 && out5[1] == 'x'
+}

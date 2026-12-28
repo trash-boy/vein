@@ -1,0 +1,432 @@
+/// Pure session lifecycle state machine and coding-agent activity detector (`namespace vein`).
+///
+/// Zero I/O, zero FFI: all transitions and state-detection heuristics are deterministic pure
+/// functions so they can be exhaustively model-checked with `pkg/verify` and unit-tested
+/// without spawning real PTYs.
+namespace vein
+
+/// High-level execution state of a managed terminal session.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AgentState {
+    Starting,
+    Working,
+    Blocked,
+    Idle,
+    Exited,
+}
+
+/// Reason why a session is currently marked `AgentState.Blocked`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BlockReason {
+    None,
+    PasswordPrompt,
+    ApprovalPrompt,
+    InputPrompt,
+}
+
+/// Target condition for `vein wait <session> --until <target>`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WaitTarget {
+    /// Wake as soon as the agent needs input (`Blocked`) or exits.
+    Blocked,
+    /// Wake when the agent settles (`Idle`) or exits.
+    Idle,
+    /// Wake when the agent either needs input (`Blocked`), settles (`Idle`), or exits.
+    Ready,
+    /// Wake only when the underlying process exits.
+    Exited,
+}
+
+/// Shell-integration (OSC 133) prompt phase observed from `pkg/vt`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShellPhase {
+    Unknown,
+    AtPrompt,
+    RunningCommand,
+}
+
+/// Returns a short lowercase label for `AgentState` (used in JSON & CLI output).
+pub fn AgentState.label(s: AgentState) -> str {
+    match s {
+        .Starting => "starting",
+        .Working => "working",
+        .Blocked => "blocked",
+        .Idle => "idle",
+        .Exited => "exited",
+    }
+}
+
+/// Parses a `WaitTarget` from CLI/JSON text.
+pub fn parse_wait_target(raw: str) -> Option<WaitTarget> {
+    if raw == "blocked" {
+        .Some(.Blocked)
+    } else if raw == "idle" {
+        .Some(.Idle)
+    } else if raw == "ready" || raw == "any" {
+        .Some(.Ready)
+    } else if raw == "exited" || raw == "exit" {
+        .Some(.Exited)
+    } else {
+        .None
+    }
+}
+
+/// Returns a human-readable label for `BlockReason`.
+pub fn BlockReason.label(r: BlockReason) -> str {
+    match r {
+        .None => "",
+        .PasswordPrompt => "password prompt",
+        .ApprovalPrompt => "approval prompt",
+        .InputPrompt => "waiting for input",
+    }
+}
+
+/// Returns `true` when `state` satisfies a waiter watching for `target`.
+///
+/// Safety invariant: `AgentState.Exited` ALWAYS satisfies every `WaitTarget` so no waiter can
+/// starve forever after a session dies.
+pub fn wait_satisfied(target: WaitTarget, state: AgentState) -> bool {
+    if state == AgentState.Exited {
+        return true
+    }
+    match target {
+        .Blocked => state == AgentState.Blocked,
+        .Idle => state == AgentState.Idle,
+        .Ready => state == AgentState.Blocked || state == AgentState.Idle,
+        .Exited => false,
+    }
+}
+
+/// Checks if ASCII string `haystack` contains lowercase `needle` (case-insensitive ASCII).
+pub fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let last = hlen - nlen
+    for i in 0..=last {
+        let matched = loop (j: u64 = 0) {
+            if j == nlen {
+                break true
+            }
+            let hb = haystack.byte(i + j)
+            let hl = if hb >= 'A' && hb <= 'Z' { hb + 32 } else { hb }
+            let nb = needle.byte(j)
+            let nl = if nb >= 'A' && nb <= 'Z' { nb + 32 } else { nb }
+            if hl != nl {
+                break false
+            }
+            continue(j + 1)
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts the last non-empty trimmed line from a VT plain-text screen snapshot.
+pub fn last_non_empty_line(text: str) -> str {
+    let lines = text.lines()
+    let n = lines.len()
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        let trimmed = lines[idx].trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    ""
+}
+
+/// Inspects the last few non-empty lines of a terminal screen for approval/confirmation prompts
+/// commonly emitted by coding agents (Claude Code, Codex, OpenCode, interactive CLIs).
+pub fn detect_prompt_hint(tail_text: str) -> BlockReason {
+    let lines = tail_text.lines()
+    let n = lines.len()
+    let checked: u64 = 0
+    let idx = n
+    while idx > 0 && checked < 6 {
+        idx -= 1
+        let line = lines[idx].trim()
+        if line.is_empty() {
+            continue
+        }
+        checked += 1
+        // Strong password/passphrase cues
+        if contains_ascii_ci(line, "password:") || contains_ascii_ci(line, "passphrase") {
+            return .PasswordPrompt
+        }
+        // Approval / confirmation prompts (Claude Code, Codex, git, sudo, apt, brew, etc.)
+        if contains_ascii_ci(line, "[y/n]")
+            || contains_ascii_ci(line, "(y/n)")
+            || contains_ascii_ci(line, "[yes/no]")
+            || contains_ascii_ci(line, "do you want to proceed")
+            || contains_ascii_ci(line, "allow once")
+            || contains_ascii_ci(line, "allow always")
+            || contains_ascii_ci(line, "approve")
+            || contains_ascii_ci(line, "press enter to continue")
+            || contains_ascii_ci(line, "waiting for user")
+            || contains_ascii_ci(line, "confirm?")
+            || contains_ascii_ci(line, "continue?")
+        {
+            return .ApprovalPrompt
+        }
+        // Interactive agent/REPL input prompts on the very bottom non-empty line
+        if checked == 1 {
+            if line.ends_with("?")
+                || line.starts_with("❯")
+                || line.starts_with("›")
+                || line == ">"
+                || line.starts_with("> ")
+            {
+                return .InputPrompt
+            }
+        }
+    }
+    .None
+}
+
+/// Input snapshot for `classify_activity`.
+@derive(Copy)
+pub struct ActivityInput {
+    pub exited: bool = false,
+    pub is_password_mode: bool = false,
+    pub shell_phase: ShellPhase = ShellPhase.Unknown,
+    pub has_output: bool = false,
+    pub quiet_ms: u64 = 0,
+    pub prompt_hint: BlockReason = BlockReason.None,
+}
+
+/// Pure classifier combining process exit, PTY line discipline, OSC 133 shell phase, screen
+/// tail heuristics, and output silence duration into `(AgentState, BlockReason)`.
+pub fn classify_activity(inp: ActivityInput) -> (AgentState, BlockReason) {
+    if inp.exited {
+        return (.Exited, .None)
+    }
+    if inp.is_password_mode {
+        return (.Blocked, .PasswordPrompt)
+    }
+    if inp.shell_phase == ShellPhase.AtPrompt {
+        if inp.prompt_hint == BlockReason.ApprovalPrompt {
+            return (.Blocked, .ApprovalPrompt)
+        }
+        return (.Idle, .None)
+    }
+    if !inp.has_output {
+        if inp.quiet_ms >= 1500 {
+            return (.Idle, .None)
+        }
+        return (.Starting, .None)
+    }
+    // Active output burst (< 1.2s since last PTY byte)
+    if inp.quiet_ms < 1200 {
+        // Explicit approval prompt that already settled briefly (>= 400ms) surfaces quickly
+        if inp.quiet_ms >= 400 && inp.prompt_hint == BlockReason.ApprovalPrompt {
+            return (.Blocked, .ApprovalPrompt)
+        }
+        return (.Working, .None)
+    }
+    // Output has paused for >= 1.2s: inspect prompt cues
+    if inp.prompt_hint != BlockReason.None {
+        return (.Blocked, inp.prompt_hint)
+    }
+    if inp.shell_phase == ShellPhase.RunningCommand && inp.quiet_ms < 5000 {
+        return (.Working, .None)
+    }
+    if inp.quiet_ms >= 2500 {
+        return (.Idle, .None)
+    }
+    (.Working, .None)
+}
+
+/// Pure, copyable session lifecycle state machine used both by the live daemon and by
+/// exhaustive `pkg/verify` model checking.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SessionMachine {
+    pub state: AgentState = AgentState.Starting,
+    pub block_reason: BlockReason = BlockReason.None,
+    pub attached: u8 = 0,
+    pub waiters_blocked: u8 = 0,
+    pub waiters_idle: u8 = 0,
+    pub waiters_ready: u8 = 0,
+    pub waiters_exited: u8 = 0,
+    pub last_woke: u8 = 0,
+}
+
+/// Deterministic events that drive `SessionMachine`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MachineEvent {
+    OutputBurst,
+    QuietApproval,
+    QuietPassword,
+    QuietIdle,
+    AttachClient,
+    DetachClient,
+    AddWaiter(WaitTarget),
+    ProcessExited,
+    KillSession,
+}
+
+/// Total number of pending waiters currently blocked on this session.
+priv fn total_waiters(m: SessionMachine) -> u64 {
+    m.waiters_blocked.to_u64()
+        + m.waiters_idle.to_u64()
+        + m.waiters_ready.to_u64()
+        + m.waiters_exited.to_u64()
+}
+
+/// Flushes any waiters whose target condition is satisfied by `m.state`, recording how many woke.
+pub fn settle_waiters(m: SessionMachine) -> SessionMachine {
+    let wb = m.waiters_blocked
+    let wi = m.waiters_idle
+    let wr = m.waiters_ready
+    let we = m.waiters_exited
+    let woke: u8 = 0
+
+    if wait_satisfied(.Blocked, m.state) && wb > 0 {
+        woke = woke + wb
+        wb = 0
+    }
+    if wait_satisfied(.Idle, m.state) && wi > 0 {
+        woke = woke + wi
+        wi = 0
+    }
+    if wait_satisfied(.Ready, m.state) && wr > 0 {
+        woke = woke + wr
+        wr = 0
+    }
+    if wait_satisfied(.Exited, m.state) && we > 0 {
+        woke = woke + we
+        we = 0
+    }
+    SessionMachine {
+        state: m.state,
+        block_reason: m.block_reason,
+        attached: m.attached,
+        waiters_blocked: wb,
+        waiters_idle: wi,
+        waiters_ready: wr,
+        waiters_exited: we,
+        last_woke: woke,
+    }
+}
+
+/// Pure transition function for `SessionMachine`.
+///
+/// Key guarantees (formally proved in `verify_tests.blood`):
+/// 1. `Exited` is absorbing: no output or quiet event can resurrect a dead session.
+/// 2. `DetachClient` never kills or alters a live session's `AgentState` (detach-safe).
+/// 3. `ProcessExited` / `KillSession` always transitions to `Exited` and drains all waiters.
+/// 4. `AddWaiter` wakes immediately if the current state already satisfies the target.
+pub fn step_machine(m: SessionMachine, ev: MachineEvent) -> SessionMachine {
+    let base = SessionMachine { last_woke: 0, ..m }
+    match ev {
+        .OutputBurst => {
+            if base.state == AgentState.Exited {
+                return base
+            }
+            settle_waiters(SessionMachine { state: .Working, block_reason: .None, ..base })
+        },
+        .QuietApproval => {
+            if base.state == AgentState.Exited {
+                return base
+            }
+            settle_waiters(SessionMachine { state: .Blocked, block_reason: .ApprovalPrompt, ..base })
+        },
+        .QuietPassword => {
+            if base.state == AgentState.Exited {
+                return base
+            }
+            settle_waiters(SessionMachine { state: .Blocked, block_reason: .PasswordPrompt, ..base })
+        },
+        .QuietIdle => {
+            if base.state == AgentState.Exited {
+                return base
+            }
+            settle_waiters(SessionMachine { state: .Idle, block_reason: .None, ..base })
+        },
+        .AttachClient => {
+            let next_att = if base.attached < 255 { base.attached + 1 } else { 255 }
+            SessionMachine { attached: next_att, ..base }
+        },
+        .DetachClient => {
+            let next_att = if base.attached > 0 { base.attached - 1 } else { 0 }
+            SessionMachine { attached: next_att, ..base }
+        },
+        .AddWaiter(target) => {
+            if wait_satisfied(target, base.state) {
+                return SessionMachine { last_woke: 1, ..base }
+            }
+            let next = match target {
+                .Blocked => SessionMachine { waiters_blocked: base.waiters_blocked + 1, ..base },
+                .Idle => SessionMachine { waiters_idle: base.waiters_idle + 1, ..base },
+                .Ready => SessionMachine { waiters_ready: base.waiters_ready + 1, ..base },
+                .Exited => SessionMachine { waiters_exited: base.waiters_exited + 1, ..base },
+            }
+            settle_waiters(next)
+        },
+        .ProcessExited | .KillSession => {
+            settle_waiters(SessionMachine { state: .Exited, block_reason: .None, ..base })
+        },
+    }
+}
+
+test "detect_prompt_hint recognizes coding agent approval and password cues" {
+    assert detect_prompt_hint("Running tests...\nDo you want to proceed? [y/N]") == BlockReason.ApprovalPrompt
+    assert detect_prompt_hint("Claude wants to run bash\n  Allow once / Allow always") == BlockReason.ApprovalPrompt
+    assert detect_prompt_hint("sudo password:\nPassword:") == BlockReason.PasswordPrompt
+    assert detect_prompt_hint("compiling crate 1/42\n   Compiling vein v0.1.0") == BlockReason.None
+    assert detect_prompt_hint("ready\n❯ ") == BlockReason.InputPrompt
+}
+
+test "classify_activity prioritizes exit, password mode, OSC 133, and silence heuristics" {
+    let (s1, r1) = classify_activity(ActivityInput { exited: true, is_password_mode: true, shell_phase: .RunningCommand, has_output: true, quiet_ms: 0, prompt_hint: .ApprovalPrompt })
+    assert s1 == AgentState.Exited && r1 == BlockReason.None
+
+    let (s2, r2) = classify_activity(ActivityInput { is_password_mode: true, shell_phase: .RunningCommand, has_output: true, quiet_ms: 100 })
+    assert s2 == AgentState.Blocked && r2 == BlockReason.PasswordPrompt
+
+    let (s3, _) = classify_activity(ActivityInput { shell_phase: .AtPrompt, has_output: true, quiet_ms: 50 })
+    assert s3 == AgentState.Idle
+
+    let (s4, r4) = classify_activity(ActivityInput { has_output: true, quiet_ms: 600, prompt_hint: .ApprovalPrompt })
+    assert s4 == AgentState.Blocked && r4 == BlockReason.ApprovalPrompt
+
+    let (s5, _) = classify_activity(ActivityInput { has_output: true, quiet_ms: 300 })
+    assert s5 == AgentState.Working
+
+    let (s6, _) = classify_activity(ActivityInput { has_output: true, quiet_ms: 3000 })
+    assert s6 == AgentState.Idle
+}
+
+test "step_machine keeps session alive across detach and wakes all waiters on exit" {
+    let m = SessionMachine {}
+    m = step_machine(m, .AttachClient)
+    m = step_machine(m, .OutputBurst)
+    assert m.state == AgentState.Working && m.attached == 1
+
+    m = step_machine(m, .AddWaiter(.Blocked))
+    m = step_machine(m, .AddWaiter(.Exited))
+    assert total_waiters(m) == 2
+
+    // Detaching does NOT stop the running agent
+    m = step_machine(m, .DetachClient)
+    assert m.state == AgentState.Working && m.attached == 0
+
+    // Agent hits an approval prompt -> blocked waiter wakes, exited waiter stays
+    m = step_machine(m, .QuietApproval)
+    assert m.state == AgentState.Blocked && m.last_woke == 1 && total_waiters(m) == 1
+
+    // Process exits -> remaining waiter wakes, session cannot resurrect
+    m = step_machine(m, .ProcessExited)
+    assert m.state == AgentState.Exited && m.last_woke == 1 && total_waiters(m) == 0
+
+    m = step_machine(m, .OutputBurst)
+    assert m.state == AgentState.Exited
+}

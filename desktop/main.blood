@@ -1,0 +1,613 @@
+/// Native GPU desktop monitor window for Vein (`namespace vein_ui`), built with Blood's
+/// `pkg/ui` and `pkg/ui/app`. Connects to the local `vein` Unix-socket daemon to display live
+/// coding-agent sessions, surface `blocked` prompts, preview clean VT output, and send replies.
+namespace vein_ui
+
+pub const VEIN_UI_VERSION: str = "0.1.0"
+
+@derive(std.Json, Eq, Show)
+pub struct SessionSummary {
+    pub name: str = "",
+    pub program: str = "",
+    pub cwd: str = "",
+    pub pid: u32 = 0,
+    pub rows: u16 = 24,
+    pub cols: u16 = 80,
+    pub state: str = "starting",
+    pub block_reason: str = "",
+    pub exit_code: i64 = -1,
+    pub attached: u64 = 0,
+    pub total_bytes: u64 = 0,
+    pub uptime_ms: u64 = 0,
+    pub quiet_ms: u64 = 0,
+    pub preview: str = "",
+    pub title: str = "",
+    pub vt_cwd: str = "",
+}
+
+@derive(std.Json)
+priv struct ClientMsg {
+    op: str = "",
+    name: str = "",
+    lines: u64 = 40,
+    text: str = "",
+    data_b64: str = "",
+    enter: bool = true,
+}
+
+@derive(std.Json)
+priv struct ServerMsg {
+    ok: bool = true,
+    kind: str = "",
+    error: str = "",
+    pid: u32 = 0,
+    text: str = "",
+    sessions: Vec<SessionSummary> = [],
+}
+
+priv fn default_socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("VEIN_SOCKET") is .Some(p) {
+        return p
+    }
+    if std.sys.Env.var_non_empty("VEIN_DIR") is .Some(d) {
+        return "$d/vein.sock"
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return "$home/.vein/vein.sock"
+    }
+    "/tmp/vein/vein.sock"
+}
+
+priv fn rpc_call(sock_path: str, req: ClientMsg) -> Result<ServerMsg, str>
+    needs { std.sys.Unix, std.sys.Net }
+{
+    let conn_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(sock_path)
+    let .Ok(fd) = move conn_res else {
+        return .Err("daemon not running")
+    }
+    let line = std.json.encode(req)
+    line.push("\n")
+    if (try std.sys.Net.send(fd, std.bytes.of_str(line))) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("write failed")
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let reply_opt: Option<str> = loop {
+        let nl = std.bytes.find_byte(buf, 0, buf.len(), '\n')
+        if nl < buf.len() {
+            let span = std.bytes.Span { off: 0u32, len: nl.to_u32() }
+            let txt: Option<str> = try { .Some(std.bytes.to_str(buf.view_span(span))?.trim()) } catch { std.Malformed { .. } => .None }
+            break txt
+        }
+        let rd: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, 8192)
+        match rd {
+            .Ok(n) => if n == 0 { break .None },
+            .Err(e) => {
+                if e.kind is .Other(code) && code == std.os.EINTR { continue }
+                break .None
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let .Some(rline) = reply_opt else { return .Err("closed") }
+    try { .Ok(std.json.decode<ServerMsg>(rline)?) } catch { std.json.Bad { .. } => .Err("bad json") }
+}
+
+/// Interactive application state for `vein-ui`.
+pub struct AppState {
+    pub sock_path: str = "",
+    pub demo: bool = false,
+    pub daemon_online: bool = false,
+    pub daemon_pid: u32 = 0,
+    pub sessions: Vec<SessionSummary> = [],
+    pub selected: u64 = 0,
+    pub preview_lines: Vec<str> = [],
+    pub input_text: str = "",
+    pub status_note: str = "",
+}
+
+pub enum Msg {
+    Tick,
+    Refresh,
+    Select(u64),
+    InputChanged(str),
+    SendInput,
+    ApproveYes,
+    SendCtrlC,
+    SpawnShell,
+    KillSelected,
+}
+
+priv fn split_preview_lines(text: str, max_lines: u64) -> Vec<str> {
+    let all = text.lines()
+    let end = all.len()
+    while end > 0 && all[end - 1].trim().is_empty() {
+        end -= 1
+    }
+    let start = if end > max_lines { end - max_lines } else { 0 }
+    let out = Vec.new<str>()
+    for i in start..end {
+        out.push(all[i].clone())
+    }
+    out
+}
+
+/// Builds a rich demo state showcasing Vein's multi-agent dashboard.
+pub fn make_demo_state() -> AppState {
+    AppState {
+        sock_path: "~/.vein/vein.sock",
+        demo: true,
+        daemon_online: true,
+        daemon_pid: 48210,
+        sessions: [
+            SessionSummary {
+                name: "claude-refactor",
+                program: "claude",
+                cwd: "~/src/vein",
+                pid: 48219,
+                rows: 32,
+                cols: 112,
+                state: "blocked",
+                block_reason: "approval prompt",
+                attached: 1,
+                preview: "Do you want to proceed? [y/N]",
+            },
+            SessionSummary {
+                name: "codex-verify",
+                program: "codex",
+                cwd: "~/src/vein",
+                pid: 48244,
+                rows: 32,
+                cols: 112,
+                state: "working",
+                preview: "Running pkg/verify exhaustive state exploration...",
+            },
+            SessionSummary {
+                name: "blood-tests",
+                program: "blood",
+                cwd: "~/src/vein",
+                pid: 48291,
+                rows: 24,
+                cols: 96,
+                state: "idle",
+                preview: "ok listed=0 picked=11 passed=11 failed=0",
+            },
+            SessionSummary {
+                name: "release-build",
+                program: "blood",
+                cwd: "~/src/vein",
+                pid: 48305,
+                rows: 24,
+                cols: 96,
+                state: "exited",
+                exit_code: 0,
+                preview: "ok: built vein.main -> ./vein (2.1 MB)",
+            },
+        ],
+        selected: 0,
+        preview_lines: [
+            "● Claude Code — vein (Blood 0.0.25)",
+            "",
+            "  Updated daemon.blood: added NDJSON `events` subscription & `--output` waiter.",
+            "  Updated proto.blood:  added `encode_key_tokens` with unit tests.",
+            "",
+            "  $ blood check --all-errors && blood test && blood lint",
+            "  ok: check",
+            "  ok listed=0 picked=11 executed=4 passed=11 failed=0 refused=0",
+            "  ok: 0 lint findings",
+            "",
+            "  Tool Request: Bash(./scripts/e2e.sh ./vein)",
+            "  Run 10-stage live PTY + TUI integration suite?",
+            "",
+            "  ❯ Do you want to proceed? [y/N]",
+        ],
+        input_text: "",
+        status_note: "Formally verified · 6 session invariants proved by pkg/verify",
+    }
+}
+
+priv fn refresh_live(mut s: AppState) needs { std.sys.Unix, std.sys.Net } {
+    if s.demo {
+        return
+    }
+    match rpc_call(s.sock_path, ClientMsg { op: "ping" }) {
+        .Ok(p) => {
+            s.daemon_online = p.ok
+            s.daemon_pid = p.pid
+        },
+        .Err(_) => {
+            s.daemon_online = false
+            s.daemon_pid = 0
+            s.sessions = []
+            s.preview_lines = []
+            return
+        },
+    }
+    if rpc_call(s.sock_path, ClientMsg { op: "ls" }) is .Ok(resp) {
+        if resp.ok {
+            s.sessions = resp.sessions
+            if s.sessions.len() == 0 {
+                s.selected = 0
+                s.preview_lines = []
+            } else {
+                if s.selected >= s.sessions.len() {
+                    s.selected = s.sessions.len() - 1
+                }
+                let name = s.sessions[s.selected].name.clone()
+                if rpc_call(s.sock_path, ClientMsg { op: "read", name: name, lines: 26 }) is .Ok(r) {
+                    if r.ok {
+                        s.preview_lines = split_preview_lines(r.text, 22)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn badge_for_state(state: str) -> (str, ui.kit.BadgeTone) {
+    if state == "working" {
+        ("WORKING", .Ok)
+    } else if state == "blocked" {
+        ("BLOCKED", .Warn)
+    } else if state == "idle" {
+        ("IDLE", .Link)
+    } else if state == "exited" {
+        ("EXITED", .Neutral)
+    } else {
+        ("STARTING", .Neutral)
+    }
+}
+
+priv fn count_states(sessions: Vec<SessionSummary>) -> (u64, u64, u64) {
+    let w: u64 = 0
+    let b: u64 = 0
+    let id: u64 = 0
+    for i in 0..sessions.len() {
+        let st = sessions[i].state
+        if st == "working" || st == "starting" { w += 1 }
+        else if st == "blocked" { b += 1 }
+        else if st == "idle" { id += 1 }
+    }
+    (w, b, id)
+}
+
+/// Declarative GPU UI view for Vein Desktop Monitor.
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let bg_root = ui.Color.srgb(14, 17, 23, 1.0)
+    let bg_panel = ui.Color.srgb(22, 27, 36, 1.0)
+    let bg_card = ui.Color.srgb(28, 34, 46, 1.0)
+    let bg_card_sel = ui.Color.srgb(38, 49, 70, 1.0)
+    let bg_term = ui.Color.srgb(10, 13, 18, 1.0)
+    let border_col = ui.Color.srgb(42, 52, 69, 1.0)
+    let border_sel = ui.Color.srgb(255, 92, 102, 0.9)
+    let ink_hi = ui.Color.srgb(238, 242, 248, 1.0)
+    let ink_dim = ui.Color.srgb(142, 152, 170, 1.0)
+    let ink_brand = ui.Color.srgb(255, 92, 102, 1.0)
+    let ink_term = ui.Color.srgb(208, 224, 238, 1.0)
+
+    let root_st = v.style(ui.Style { bg: .Some(bg_root), pad: ui.Insets.all(14.0) })
+    let topbar_st = v.style(ui.Style {
+        bg: .Some(bg_panel),
+        border: .Some(border_col),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.xy(14.0, 10.0),
+    })
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(bg_panel),
+        border: .Some(border_col),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let detail_st = v.style(ui.Style {
+        bg: .Some(bg_panel),
+        border: .Some(border_col),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let term_st = v.style(ui.Style {
+        bg: .Some(bg_term),
+        border: .Some(border_col),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let brand_txt = v.style(ui.Style { color: .Some(ink_brand), font: ui.Font { size_pt: 17.0 } })
+    let title_txt = v.style(ui.Style { color: .Some(ink_hi), font: ui.Font { size_pt: 15.0 } })
+    let body_txt = v.style(ui.Style { color: .Some(ink_hi), font: ui.Font { size_pt: 13.0 } })
+    let dim_txt = v.style(ui.Style { color: .Some(ink_dim), font: ui.Font { size_pt: 12.0 } })
+    let mono_txt = v.style(ui.Style {
+        color: .Some(ink_term),
+        font: ui.Font { size_pt: 12.0, line_height: 17.5, face: 1u8, explicit_face: true },
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(bg_term),
+        border: .Some(border_col),
+        border_w: 1.0,
+        radius: 6.0,
+        color: .Some(ink_hi),
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let card_norm = v.style(ui.Style {
+        bg: .Some(bg_card),
+        hover_bg: .Some(ui.Color.srgb(35, 43, 58, 1.0)),
+        border: .Some(border_col),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let card_sel = v.style(ui.Style {
+        bg: .Some(bg_card_sel),
+        border: .Some(border_sel),
+        border_w: 1.5,
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+
+    let (cw, cb, ci) = count_states(s.sessions)
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+        // Top header bar
+        v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween, style: topbar_st }) { mut v =>
+            v.row("brand-grp", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text("brand", "VEIN", brand_txt)
+                ui.kit.badge(mut v, "ver", "v${VEIN_UI_VERSION}", .Neutral, .Dark)
+                let daemon_lbl = if s.daemon_online { "daemon pid ${s.daemon_pid}" } else { "daemon offline" }
+                v.text("daemon-lbl", daemon_lbl, dim_txt)
+            }
+            v.row("stats-grp", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.badge(mut v, "cnt-w", "work $cw", .Ok, .Dark)
+                ui.kit.badge(mut v, "cnt-b", "blocked $cb", if cb > 0 { .Warn } else { .Neutral }, .Dark)
+                ui.kit.badge(mut v, "cnt-i", "idle $ci", .Link, .Dark)
+                ui.kit.button(mut v, "btn-new", "+ New Shell", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .SpawnShell)
+                ui.kit.button(mut v, "btn-ref", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .Refresh)
+            }
+        }
+
+        // Main two-column split
+        v.row("split", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            // Left column: sessions list
+            v.col("sidebar", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fill, gap: 8.0, style: sidebar_st }) { mut v =>
+                v.text("sb-hdr", "SESSIONS (${s.sessions.len()})", dim_txt)
+                v.scroll("sb-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                    if s.sessions.len() == 0 {
+                        ui.kit.empty_state(
+                            mut v,
+                            "empty-s",
+                            "○",
+                            "No active sessions",
+                            "Start a coding agent with `vein run --bg` or click New Shell.",
+                            "New Shell",
+                            .Dark,
+                            .Some(.SpawnShell),
+                        )
+                    } else {
+                        for i in 0..s.sessions.len() {
+                            let sess = s.sessions[i]
+                            let is_sel = i == s.selected
+                            let (blbl, btone) = badge_for_state(sess.state)
+                            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: if is_sel { card_sel } else { card_norm } }) { mut v =>
+                                v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.text("nm", sess.name, body_txt)
+                                    ui.kit.badge(mut v, "st", blbl, btone, .Dark)
+                                }
+                                let sub = "pid ${sess.pid} · ${sess.program}"
+                                v.text("sub", sub, dim_txt)
+                                if !sess.preview.is_empty() {
+                                    v.text("prev", sess.preview, dim_txt)
+                                }
+                            }
+                            v.on_click(.Select(i))
+                        }
+                    }
+                }
+            }
+
+            // Right column: live detail & preview
+            v.col("detail", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: detail_st }) { mut v =>
+                if s.sessions.len() > 0 && s.selected < s.sessions.len() {
+                    let cur = s.sessions[s.selected]
+                    let (blbl, btone) = badge_for_state(cur.state)
+                    v.row("d-hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.row("d-title-grp", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            v.text("d-name", cur.name, title_txt)
+                            ui.kit.badge(mut v, "d-badge", blbl, btone, .Dark)
+                            v.text("d-meta", "${cur.cwd} · ${cur.cols}x${cur.rows} · pid ${cur.pid}", dim_txt)
+                        }
+                        v.row("d-acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            if cur.state == "blocked" {
+                                ui.kit.button(mut v, "btn-yes", "Approve (y)", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .ApproveYes)
+                            }
+                            ui.kit.button(mut v, "btn-int", "Ctrl+C", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .SendCtrlC)
+                            ui.kit.button(mut v, "btn-kill", "Kill", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, .KillSelected)
+                        }
+                    }
+
+                    if !cur.block_reason.is_empty() {
+                        ui.kit.callout(
+                            mut v,
+                            "blocked-banner",
+                            .Warn,
+                            "Agent Needs Input",
+                            "Detected ${cur.block_reason}. Review output below and reply or approve.",
+                            .Dark,
+                        )
+                    }
+
+                    // Live VT terminal output surface
+                    v.scroll("term-scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: term_st }) { mut v =>
+                        if s.preview_lines.len() == 0 {
+                            v.text("t-empty", "(waiting for terminal output...)", dim_txt)
+                        } else {
+                            for li in 0..s.preview_lines.len() {
+                                let txt = if s.preview_lines[li].is_empty() { " " } else { s.preview_lines[li] }
+                                v.text("l-$li", txt, mono_txt)
+                            }
+                        }
+                    }
+
+                    // Quick reply input row
+                    v.row("send-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.field("reply-input", "Send command or reply to ${cur.name}...", s.input_text, ui.FieldSpec { style: field_st }, { move txt => .InputChanged(move txt) })
+                        ui.kit.button(mut v, "btn-send", "Send", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .SendInput)
+                    }
+                } else {
+                    v.text("no-sel", "Select a session on the left to inspect its live VT screen.", dim_txt)
+                }
+
+                if !s.status_note.is_empty() {
+                    v.text("foot-note", s.status_note, dim_txt)
+                }
+            }
+        }
+    }
+}
+
+priv fn on_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Unix, std.sys.Net } {
+    match move msg {
+        .Tick => {
+            refresh_live(mut s)
+            cmds.after(std.time.millis(500), .Tick)
+        },
+        .Refresh => {
+            refresh_live(mut s)
+            s.status_note = "Refreshed from daemon"
+        },
+        .Select(ix) => {
+            if ix < s.sessions.len() {
+                s.selected = ix
+                refresh_live(mut s)
+            }
+        },
+        .InputChanged(txt) => {
+            s.input_text = txt
+        },
+        .SendInput => {
+            if !s.input_text.is_empty() && s.selected < s.sessions.len() {
+                let target = s.sessions[s.selected].name.clone()
+                let payload = s.input_text.clone()
+                s.input_text = ""
+                if !s.demo {
+                    let _ = rpc_call(s.sock_path, ClientMsg { op: "send", name: target.clone(), text: payload, enter: true })
+                    refresh_live(mut s)
+                }
+                s.status_note = "Sent input to $target"
+            }
+        },
+        .ApproveYes => {
+            if s.selected < s.sessions.len() {
+                let target = s.sessions[s.selected].name.clone()
+                if !s.demo {
+                    let _ = rpc_call(s.sock_path, ClientMsg { op: "send", name: target.clone(), text: "y", enter: true })
+                    refresh_live(mut s)
+                }
+                s.status_note = "Sent 'y' approval to $target"
+            }
+        },
+        .SendCtrlC => {
+            if s.selected < s.sessions.len() {
+                let target = s.sessions[s.selected].name.clone()
+                if !s.demo {
+                    let b64 = std.enc.base64_str([0x03u8], .Standard)
+                    let _ = rpc_call(s.sock_path, ClientMsg { op: "send", name: target.clone(), data_b64: b64, enter: false })
+                    refresh_live(mut s)
+                }
+                s.status_note = "Sent Ctrl+C to $target"
+            }
+        },
+        .SpawnShell => {
+            if !s.demo {
+                let _ = rpc_call(s.sock_path, ClientMsg { op: "run" })
+                refresh_live(mut s)
+            }
+            s.status_note = "Spawned new shell session"
+        },
+        .KillSelected => {
+            if s.selected < s.sessions.len() {
+                let target = s.sessions[s.selected].name.clone()
+                if !s.demo {
+                    let _ = rpc_call(s.sock_path, ClientMsg { op: "kill", name: target.clone() })
+                    refresh_live(mut s)
+                }
+                s.status_note = "Killed $target"
+            }
+        },
+    }
+}
+
+priv fn render_screenshot(state: AppState, out_path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let sh = ui.Window.open(980.0, 620.0, "Vein", .Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    let sc = ui.Scene.open<Msg>(16384, 980.0, 620.0)
+    // Two steps ensure layout & text metrics settle cleanly
+    let kind1 = ui.Scene.step_host_with(mut sc, state, mut sh, draw_app)
+    let _ = ui.Window.present_offscreen(mut sh, mut sc, kind1, true)
+    let kind2 = ui.Scene.step_host_with(mut sc, state, mut sh, draw_app)
+    let _ = ui.Window.present_offscreen(mut sh, mut sc, kind2, true)
+    let ok = ui.Window.screenshot(sh, out_path)
+    ui.Window.close(mut sh)
+    if ok {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("saved GPU screenshot -> $out_path\n")) ?? false
+        0
+    } else {
+        std.sys.Stdio.eprintln("vein-ui: failed to save screenshot to $out_path")
+        1
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let sock_path = default_socket_path()
+        let demo = false
+        let screenshot_path = ""
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--socket" && i + 1 < args.len() {
+                i += 1
+                sock_path = args[i].clone()
+            } else if a == "--demo" {
+                demo = true
+            } else if a == "--screenshot" && i + 1 < args.len() {
+                i += 1
+                screenshot_path = args[i].clone()
+            } else if a == "-h" || a == "--help" {
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("vein-ui ${VEIN_UI_VERSION} — Native GPU desktop monitor for Vein\nUsage: vein-ui [--socket PATH] [--demo] [--screenshot OUT.png]\n")) ?? false
+                return 0
+            }
+            i += 1
+        }
+
+        let state = if demo {
+            make_demo_state()
+        } else {
+            let s = AppState { sock_path: sock_path }
+            refresh_live(mut s)
+            s
+        }
+
+        if !screenshot_path.is_empty() {
+            return render_screenshot(state, screenshot_path)
+        }
+
+        ui.app.run(
+            "Vein — Coding Agent Terminal Monitor",
+            980.0,
+            620.0,
+            move state,
+            draw_app,
+            { mut st, move m, mut cmds => on_msg(mut st, move m, mut cmds) },
+        )
+    }
+}
+
+test "vein-ui builds demo layout cleanly in headless scene" {
+    let sh = ui.Window.headless(.Dark)
+    let sc = ui.Scene.open<Msg>(8192, 980.0, 620.0)
+    let st = make_demo_state()
+    let _ = ui.Scene.step_outline_with(mut sc, st, mut sh, ui.OutlineText {}, draw_app)
+    assert st.sessions.len() == 4
+    assert st.sessions[0].state == "blocked"
+}
