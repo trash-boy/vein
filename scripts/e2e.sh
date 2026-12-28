@@ -149,11 +149,20 @@ grep -q '"event":"started"' "$EV_FILE"
 grep -q '"name":"evtest"' "$EV_FILE"
 echo "  -> vein events NDJSON stream OK"
 
-echo "[10/11] Atomic daemon safety guards (snapshot, stale expected_pid kill, stale prompt_epoch approve)"
+echo "[10/11] Atomic daemon safety guards (daemon_instance, session_id, consumed epoch, attach race, live password mode)"
 "$BIN" run --bg --name guarded -- /bin/sh -c 'printf "Proceed? [y/N] "; read a; echo "DONE:$a"'
 "$BIN" wait guarded --until blocked --timeout 5 >/dev/null
+
+# Also spin up a second blocked prompt for attach-input epoch-revocation test
+"$BIN" run --bg --name race-att -- /bin/sh -c 'printf "Continue? [y/N] "; read a; echo "ATT:$a"; sleep 5'
+"$BIN" wait race-att --until blocked --timeout 5 >/dev/null
+
+# Also spin up a live password-mode session to verify reject_password_mode live kernel check
+"$BIN" run --bg --name pwguard -- /bin/sh -c 'stty -echo; printf "Secret: "; read pw; stty echo; echo "PW_DONE"'
+"$BIN" wait pwguard --until blocked --timeout 5 >/dev/null
+
 python3 -I - "$VEIN_SOCKET" <<'PY'
-import json, socket, sys
+import base64, json, socket, sys, time
 
 sock_path = sys.argv[1]
 def rpc(payload):
@@ -172,22 +181,56 @@ def rpc(payload):
 
 snap = rpc({"op": "snapshot", "name": "guarded", "lines": 20})
 assert snap["ok"] and snap["kind"] == "snapshot", snap
+di = snap["daemon_instance"]
+assert di > 0, f"missing daemon_instance: {snap}"
 sess = [x for x in snap["sessions"] if x["name"] == "guarded"][0]
 assert sess["session_id"] > 0 and sess["prompt_epoch"] > 0, sess
 assert "Proceed? [y/N]" in snap["text"], snap
 
-# 1. Kill with wrong expected_pid MUST be rejected atomically
-bad_kill = rpc({"op": "kill", "name": "guarded", "expected_session_id": sess["session_id"], "expected_pid": sess["pid"] + 9999})
-assert not bad_kill["ok"], f"stale pid kill should fail: {bad_kill}"
+# 1. Wrong expected_daemon_instance MUST fail on kill & send
+assert not rpc({"op": "kill", "name": "guarded", "expected_daemon_instance": di + 1, "expected_session_id": sess["session_id"], "expected_pid": sess["pid"]})["ok"]
+assert not rpc({"op": "send", "name": "guarded", "text": "y", "enter": True, "expected_daemon_instance": di + 1, "expected_session_id": sess["session_id"], "expected_pid": sess["pid"], "expected_prompt_epoch": sess["prompt_epoch"]})["ok"]
 
-# 2. Approval send with stale prompt_epoch MUST be rejected atomically
-bad_app = rpc({"op": "send", "name": "guarded", "text": "y", "enter": True, "expected_session_id": sess["session_id"], "expected_pid": sess["pid"], "expected_prompt_epoch": sess["prompt_epoch"] + 77})
-assert not bad_app["ok"], f"stale prompt_epoch approve should fail: {bad_app}"
+# 2. Wrong expected_session_id & wrong expected_pid MUST fail
+assert not rpc({"op": "kill", "name": "guarded", "expected_daemon_instance": di, "expected_session_id": sess["session_id"] + 99, "expected_pid": sess["pid"]})["ok"]
+assert not rpc({"op": "kill", "name": "guarded", "expected_daemon_instance": di, "expected_session_id": sess["session_id"], "expected_pid": sess["pid"] + 9999})["ok"]
 
-# 3. Approval send with exact (session_id, pid, prompt_epoch) succeeds
-good_app = rpc({"op": "send", "name": "guarded", "text": "y", "enter": True, "expected_session_id": sess["session_id"], "expected_pid": sess["pid"], "expected_prompt_epoch": sess["prompt_epoch"]})
-assert good_app["ok"], f"matching prompt_epoch approve should succeed: {good_app}"
-print("  -> atomic snapshot + stale pid kill + stale prompt_epoch guards OK")
+# 3. Exact (daemon_instance, session_id, pid, prompt_epoch) succeeds, and immediate REPLAY of the exact consumed epoch MUST fail!
+good_app = rpc({"op": "send", "name": "guarded", "text": "y", "enter": True, "expected_daemon_instance": di, "expected_session_id": sess["session_id"], "expected_pid": sess["pid"], "expected_prompt_epoch": sess["prompt_epoch"]})
+assert good_app["ok"], f"matching approve should succeed: {good_app}"
+replay_app = rpc({"op": "send", "name": "guarded", "text": "y", "enter": True, "expected_daemon_instance": di, "expected_session_id": sess["session_id"], "expected_pid": sess["pid"], "expected_prompt_epoch": sess["prompt_epoch"]})
+assert not replay_app["ok"], f"consumed prompt_epoch replay MUST fail: {replay_app}"
+
+# 4. Attach `input` frame revokes pending prompt_epoch so concurrent approval with old epoch fails!
+att_snap = rpc({"op": "snapshot", "name": "race-att", "lines": 20})
+att_sess = [x for x in att_snap["sessions"] if x["name"] == "race-att"][0]
+att_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+att_s.settimeout(3.0)
+att_s.connect(sock_path)
+att_s.sendall((json.dumps({"op": "attach", "name": "race-att", "rows": 24, "cols": 80}) + "\n").encode("utf-8"))
+buf = b""
+while b"\n" not in buf:
+    buf += att_s.recv(8192)
+att_s.sendall((json.dumps({"op": "input", "data_b64": base64.b64encode(b"n\r").decode("ascii")}) + "\n").encode("utf-8"))
+time.sleep(0.15)
+stale_after_attach = rpc({"op": "send", "name": "race-att", "text": "y", "enter": True, "expected_daemon_instance": di, "expected_session_id": att_sess["session_id"], "expected_pid": att_sess["pid"], "expected_prompt_epoch": att_sess["prompt_epoch"]})
+assert not stale_after_attach["ok"], f"attach input MUST revoke prompt_epoch: {stale_after_attach}"
+att_s.close()
+
+# 5. Live password mode rejects plaintext send when reject_password_mode=True
+pw_snap = rpc({"op": "snapshot", "name": "pwguard", "lines": 20})
+pw_sess = [x for x in pw_snap["sessions"] if x["name"] == "pwguard"][0]
+pw_rej = rpc({"op": "send", "name": "pwguard", "text": "leaked", "enter": True, "expected_daemon_instance": di, "expected_session_id": pw_sess["session_id"], "expected_pid": pw_sess["pid"], "reject_password_mode": True})
+assert not pw_rej["ok"], f"password mode MUST reject reject_password_mode send: {pw_rej}"
+
+# 6. Same-named session killed & recreated -> old (session_id, pid) kill MUST fail!
+assert rpc({"op": "kill", "name": "race-att", "expected_daemon_instance": di, "expected_session_id": att_sess["session_id"], "expected_pid": att_sess["pid"]})["ok"]
+recreated = rpc({"op": "run", "name": "race-att", "program": "/bin/sh", "args": ["-c", "sleep 10"]})
+assert recreated["ok"] and recreated["session_id"] != att_sess["session_id"], recreated
+old_kill = rpc({"op": "kill", "name": "race-att", "expected_daemon_instance": di, "expected_session_id": att_sess["session_id"], "expected_pid": att_sess["pid"]})
+assert not old_kill["ok"], f"old identity kill on recreated session MUST fail: {old_kill}"
+
+print("  -> all 6 atomic daemon race/safety guards verified OK")
 PY
 "$BIN" wait guarded --until exited --timeout 5 >/dev/null
 "$BIN" read guarded --lines 10 | grep -q "DONE:y"

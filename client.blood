@@ -32,6 +32,8 @@ pub fn rpc_call_timeout(sock_path: str, req: ClientMsg, timeout_ms: u64) -> Resu
     let sent: u64 = 0
     let write_ok = loop {
         if sent >= tx.len() { break true }
+        let now_w = std.perf.now_ns()
+        if now_w >= deadline_ns { break false }
         let sf = std.os.from_raw(raw_fd)
         let wr: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(sf, tx, sent)
         let _ = std.os.into_raw(move sf)
@@ -69,6 +71,9 @@ pub fn rpc_call_timeout(sock_path: str, req: ClientMsg, timeout_ms: u64) -> Resu
             let txt: Option<str> = try { .Some(std.bytes.to_str(buf.view_span(span))?.trim()) } catch { std.Malformed { .. } => .None }
             break txt
         }
+        if buf.len() >= 2_097_152 { break .None }
+        let now_r = std.perf.now_ns()
+        if now_r >= deadline_ns { break .None }
         let sf = std.os.from_raw(raw_fd)
         let rd: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(sf, mut buf, 8192)
         let _ = std.os.into_raw(move sf)
@@ -149,9 +154,9 @@ pub fn rpc_call(sock_path: str, req: ClientMsg) -> Result<ServerMsg, str>
     }
 }
 
-/// Pings the daemon; returns `Some(ServerMsg)` if alive, `None` otherwise.
-pub fn ping_daemon(sock_path: str) -> Option<ServerMsg> needs { std.sys.Unix, std.sys.Net } {
-    match rpc_call(sock_path, ClientMsg { op: "ping" }) {
+/// Pings the daemon with a bounded 500ms timeout; returns `Some(ServerMsg)` if alive, `None` otherwise.
+pub fn ping_daemon(sock_path: str) -> Option<ServerMsg> needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    match rpc_call_timeout(sock_path, ClientMsg { op: "ping" }, 500) {
         .Ok(resp) => if resp.ok { .Some(resp) } else { .None },
         .Err(_) => .None,
     }
@@ -160,7 +165,7 @@ pub fn ping_daemon(sock_path: str) -> Option<ServerMsg> needs { std.sys.Unix, st
 /// Ensures the background Vein daemon is running on `sock_path`, spawning a detached copy of the
 /// current `vein` binary if necessary and waiting up to 2.5 seconds for the socket to come up.
 pub fn ensure_daemon(sock_path: str) -> Result<(), str>
-    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env }
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env }
 {
     if ping_daemon(sock_path) is .Some(_) {
         return .Ok(())

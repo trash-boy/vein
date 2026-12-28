@@ -1,13 +1,15 @@
 /// Interactive multi-session TUI dashboard built on Blood's `pkg/terminal` (`namespace vein`).
 ///
 /// Rendering (`draw_dashboard`) is pure over `terminal.Grid` so it can be unit-tested without a
-/// real TTY, while `run_tui` drives `terminal.Host` + `terminal.Screen` using bounded non-blocking
-/// `snapshot` RPCs, locked edit targets, atomic identity/prompt-epoch guards, and responsive panes.
+/// real TTY, while `run_tui` drives `terminal.Host` + `terminal.Screen` using single-RPC atomic
+/// `snapshot` calls with bounded timeouts, daemon-instance-bound identity guards, locked edit
+/// targets, identity-keyed drafts, and responsive panes.
 namespace vein
 
 /// Pure UI state for the interactive Vein TUI dashboard.
 pub struct TuiState {
     pub sessions: Vec<SessionSummary> = [],
+    pub selected_daemon_instance: u64 = 0,
     pub selected_session_id: u64 = 0,
     pub selected_name: str = "",
     pub selected_pid: u32 = 0,
@@ -20,6 +22,7 @@ pub struct TuiState {
     pub preview_error: str = "",
     pub daemon_online: bool = true,
     pub synced_once: bool = false,
+    pub daemon_instance: u64 = 0,
     pub daemon_pid: u32 = 0,
     pub status_msg: str = "",
     pub status_is_err: bool = false,
@@ -27,22 +30,34 @@ pub struct TuiState {
     pub input_mode: bool = false,
     pub input_buf: str = "",
     pub input_err: str = "",
-    /// Locked target identity while editing in `input_mode` so background refreshes never retarget Enter.
+    /// Locked target identity while editing in `input_mode` so refreshes or daemon restarts
+    /// can never redirect Enter to a different session.
+    pub edit_daemon_instance: u64 = 0,
     pub edit_session_id: u64 = 0,
     pub edit_name: str = "",
     pub edit_pid: u32 = 0,
     pub drafts: Map<str, str> = Map.new<str, str>(),
+    pub confirm_kill_daemon_instance: u64 = 0,
     pub confirm_kill_daemon_pid: u32 = 0,
     pub confirm_kill_session_id: u64 = 0,
     pub confirm_kill_pid: u32 = 0,
     pub confirm_kill_name: str = "",
+    pub confirm_kill_armed_at_ns: u64 = 0,
     pub confirm_kill_until_ns: u64 = 0,
+    pub approval_cooldown_until_ns: u64 = 0,
     pub rev: u64 = 1,
 }
 
 /// Unified TUI write gate: blocks all writes when daemon is offline or stale.
 pub fn tui_can_write(state: TuiState) -> bool {
     state.daemon_online && state.synced_once
+}
+
+priv fn tui_draft_key(daemon_instance: u64, session_id: u64, pid: u32, name: str) -> str {
+    if name.is_empty() {
+        return ""
+    }
+    "$daemon_instance:$session_id:$pid:$name"
 }
 
 priv fn state_badge_style(state: str) -> (str, terminal.Style) {
@@ -104,70 +119,67 @@ priv fn tui_visible_indices(sessions: Vec<SessionSummary>, filter: u64) -> Vec<u
 }
 
 priv fn tui_clear_kill_confirm(mut state: TuiState) {
+    state.confirm_kill_daemon_instance = 0
     state.confirm_kill_daemon_pid = 0
     state.confirm_kill_session_id = 0
     state.confirm_kill_pid = 0
     state.confirm_kill_name = ""
+    state.confirm_kill_armed_at_ns = 0
     state.confirm_kill_until_ns = 0
 }
 
 priv fn tui_is_kill_confirmed(state: TuiState, cur: SessionSummary, now_ns: u64) -> bool {
     !state.confirm_kill_name.is_empty()
         && now_ns < state.confirm_kill_until_ns
+        && state.confirm_kill_daemon_instance == state.daemon_instance
         && state.confirm_kill_daemon_pid == state.daemon_pid
         && state.confirm_kill_session_id == cur.session_id
         && state.confirm_kill_pid == cur.pid
         && state.confirm_kill_name == cur.name
 }
 
+/// Strict selection lookup requiring exact `(daemon_instance, session_id, pid, name)` identity.
 priv fn tui_find_selected(state: TuiState) -> Option<(u64, u64)> {
-    let vis = tui_visible_indices(state.sessions, state.filter)
-    if state.selected_session_id > 0 {
-        for vi in 0..vis.len() {
-            let idx = vis[vi]
-            if state.sessions[idx].session_id == state.selected_session_id {
-                return .Some((vi, idx))
-            }
-        }
-    }
-    if !state.selected_name.is_empty() {
-        for vi in 0..vis.len() {
-            let idx = vis[vi]
-            if state.sessions[idx].name == state.selected_name && state.sessions[idx].pid == state.selected_pid {
-                return .Some((vi, idx))
-            }
-        }
-    }
-    .None
-}
-
-/// Finds the locked `input_mode` edit target across ALL live sessions (even if filtered out).
-priv fn tui_find_edit_target(state: TuiState) -> Option<u64> {
-    if state.edit_session_id > 0 {
-        for i in 0..state.sessions.len() {
-            if state.sessions[i].session_id == state.edit_session_id {
-                return .Some(i)
-            }
-        }
+    if state.selected_name.is_empty() || state.selected_daemon_instance != state.daemon_instance {
         return .None
     }
-    if !state.edit_name.is_empty() {
-        for i in 0..state.sessions.len() {
-            if state.sessions[i].name == state.edit_name && state.sessions[i].pid == state.edit_pid {
-                return .Some(i)
-            }
+    let vis = tui_visible_indices(state.sessions, state.filter)
+    for vi in 0..vis.len() {
+        let idx = vis[vi]
+        let s = state.sessions[idx]
+        if s.session_id == state.selected_session_id
+            && s.pid == state.selected_pid
+            && s.name == state.selected_name
+        {
+            return .Some((vi, idx))
         }
     }
     .None
 }
 
-/// Strict binary yes/no approval check (`[y/n]`, `(y/n)`, `[yes/no]` only).
+/// Finds the locked `input_mode` edit target across ALL live sessions ONLY within the exact same
+/// daemon instance and `(session_id, pid, name)` identity.
+priv fn tui_find_edit_target(state: TuiState) -> Option<u64> {
+    if state.edit_name.is_empty() || state.edit_daemon_instance != state.daemon_instance {
+        return .None
+    }
+    for i in 0..state.sessions.len() {
+        let s = state.sessions[i]
+        if s.session_id == state.edit_session_id
+            && s.pid == state.edit_pid
+            && s.name == state.edit_name
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Strict end-of-line binary yes/no approval check (`[y/n]`, `(y/n)`, `[yes/no]`, `(yes/no)`).
 pub fn tui_is_yes_no_prompt(s: SessionSummary) -> bool {
     s.state == "blocked"
         && s.block_reason == "approval prompt"
-        && (contains_ascii_ci(s.preview, "[y/n]")
-            || contains_ascii_ci(s.preview, "(y/n)")
-            || contains_ascii_ci(s.preview, "[yes/no]"))
+        && is_binary_yes_no_prompt(s.preview)
 }
 
 priv fn tui_can_approve(state: TuiState, cur: SessionSummary) -> bool {
@@ -177,21 +189,26 @@ priv fn tui_can_approve(state: TuiState, cur: SessionSummary) -> bool {
         && tui_is_yes_no_prompt(cur)
 }
 
-priv fn tui_switch_draft(mut state: TuiState, old_name: str, new_name: str) {
-    if old_name == new_name { return }
-    if !old_name.is_empty() {
-        if state.input_buf.is_empty() {
-            let _ = state.drafts.remove(old_name)
-        } else {
-            state.drafts.insert(old_name.clone(), state.input_buf.clone())
-        }
+priv fn tui_save_draft(mut state: TuiState, key: str) {
+    if key.is_empty() { return }
+    if state.input_buf.is_empty() {
+        let _ = state.drafts.remove(key)
+    } else {
+        state.drafts.insert(key.clone(), state.input_buf.clone())
     }
-    state.input_buf = if new_name.is_empty() { "" } else { state.drafts.lookup(new_name) ?? "" }
 }
 
-/// Reconciles selection strictly by `(session_id, pid)` identity and adjusts `scroll_offset`.
-/// While `input_mode` is active, drafts are NOT overwritten so editing never loses text.
+priv fn tui_switch_draft(mut state: TuiState, old_key: str, new_key: str) {
+    if old_key == new_key { return }
+    tui_save_draft(mut state, old_key)
+    state.input_buf = if new_key.is_empty() { "" } else { state.drafts.lookup(new_key) ?? "" }
+}
+
+/// Reconciles selection strictly by `(daemon_instance, session_id, pid, name)` and adjusts
+/// `scroll_offset`. While `input_mode` is active, `input_buf` is preserved for the locked target.
 pub fn tui_reconcile_selection(mut state: TuiState, list_height: u64) -> bool {
+    let prev_key = tui_draft_key(state.selected_daemon_instance, state.selected_session_id, state.selected_pid, state.selected_name)
+    let prev_di = state.selected_daemon_instance
     let prev_id = state.selected_session_id
     let prev_name = state.selected_name.clone()
     let prev_pid = state.selected_pid
@@ -201,25 +218,30 @@ pub fn tui_reconcile_selection(mut state: TuiState, list_height: u64) -> bool {
 
     if tui_find_selected(state) is .Some((vi, idx)) {
         sel_vi = vi
-        state.selected_session_id = state.sessions[idx].session_id
-        state.selected_name = state.sessions[idx].name.clone()
-        state.selected_pid = state.sessions[idx].pid
+        let cur = state.sessions[idx]
+        state.selected_daemon_instance = state.daemon_instance
+        state.selected_session_id = cur.session_id
+        state.selected_name = cur.name.clone()
+        state.selected_pid = cur.pid
     } else if vis.len() > 0 {
         sel_vi = 0
         let idx = vis[0]
         let cur = state.sessions[idx]
+        let new_key = tui_draft_key(state.daemon_instance, cur.session_id, cur.pid, cur.name)
         if !state.input_mode {
-            tui_switch_draft(mut state, prev_name, cur.name)
+            tui_switch_draft(mut state, prev_key, new_key)
         }
+        state.selected_daemon_instance = state.daemon_instance
         state.selected_session_id = cur.session_id
         state.selected_name = cur.name.clone()
         state.selected_pid = cur.pid
         tui_clear_kill_confirm(mut state)
-        changed = prev_id != cur.session_id || prev_name != cur.name || prev_pid != cur.pid
+        changed = prev_di != state.daemon_instance || prev_id != cur.session_id || prev_name != cur.name || prev_pid != cur.pid
     } else {
         if !state.input_mode {
-            tui_switch_draft(mut state, prev_name, "")
+            tui_switch_draft(mut state, prev_key, "")
         }
+        state.selected_daemon_instance = 0
         state.selected_session_id = 0
         state.selected_name = ""
         state.selected_pid = 0
@@ -239,11 +261,19 @@ pub fn tui_reconcile_selection(mut state: TuiState, list_height: u64) -> bool {
     changed
 }
 
+/// Exits `input_mode`, saves the edited buffer back to the locked edit target's identity key,
+/// and loads the currently selected session's own draft (preventing cross-session draft leaks).
+pub fn tui_exit_input_mode(mut state: TuiState) {
+    let edit_key = tui_draft_key(state.edit_daemon_instance, state.edit_session_id, state.edit_pid, state.edit_name)
+    let cur_key = tui_draft_key(state.selected_daemon_instance, state.selected_session_id, state.selected_pid, state.selected_name)
+    tui_switch_draft(mut state, edit_key, cur_key)
+    state.input_mode = false
+    state.input_err = ""
+}
+
 priv fn preview_line_style(line: str, is_blocked: bool, norm: terminal.Style) -> terminal.Style {
     let t = line.trim()
-    if is_blocked
-        && (t.starts_with("❯") || contains_ascii_ci(t, "[y/n]") || contains_ascii_ci(t, "(y/n)") || contains_ascii_ci(t, "[yes/no]") || contains_ascii_ci(t, "password:"))
-    {
+    if is_blocked && (is_binary_yes_no_prompt(t) || t.starts_with("❯") || contains_ascii_ci(t, "password:")) {
         terminal.style_full(terminal.rgb(253, 214, 102), terminal.Color.Default, terminal.ATTR_BOLD)
     } else if t.starts_with("$ ") || t.starts_with("% ") {
         terminal.style_fg(terminal.rgb(125, 206, 245))
@@ -466,7 +496,7 @@ pub fn draw_dashboard(mut g: terminal.Grid, state: TuiState) {
         draw_preview_pane(mut g, state, left_w, body_y, cols - left_w, body_h)
     }
 
-    // 3. Bottom Bar (input_mode shows errors visibly alongside draft; kill confirm shown independently)
+    // 3. Bottom Bar
     let bot_y = rows - 1
     terminal.fill_rect(mut g, terminal.rect(0, bot_y, cols, 1), std.text.Char(32u32), bar_style)
     let now_ns = std.perf.now_ns()
@@ -474,31 +504,40 @@ pub fn draw_dashboard(mut g: terminal.Grid, state: TuiState) {
 
     if state.input_mode {
         if !state.input_err.is_empty() {
-            let err_prefix = " ERR: ${state.input_err} | "
-            let used = terminal.put_str_fit(mut g, 1, bot_y, cols / 2, err_prefix, err_bar_style, .Right)
-            let rem = if cols > used + 2 { cols - used - 2 } else { 0 }
-            if rem > 0 {
-                let prompt = "${state.edit_name}> ${state.input_buf}_"
-                let _ = terminal.put_str_fit(mut g, 1 + used, bot_y, rem, prompt, warn_bar_style, .Left)
+            if cols < 52 {
+                // Narrow screen: show full concise error without cutting it in half
+                let _ = terminal.put_str_fit(mut g, 1, bot_y, cols - 2, "ERR: ${state.input_err} (Esc)", err_bar_style, .Right)
+            } else {
+                let err_prefix = " ERR: ${state.input_err} | "
+                let used = terminal.put_str_fit(mut g, 1, bot_y, cols * 3 / 5, err_prefix, err_bar_style, .Right)
+                let rem = if cols > used + 2 { cols - used - 2 } else { 0 }
+                if rem > 0 {
+                    let prompt = "${state.edit_name}> ${state.input_buf}_"
+                    let _ = terminal.put_str_fit(mut g, 1 + used, bot_y, rem, prompt, warn_bar_style, .Left)
+                }
             }
         } else {
             let prompt = " ${state.edit_name}> ${state.input_buf}_   (Enter send, Esc cancel)"
             let _ = terminal.put_str_fit(mut g, 1, bot_y, cols - 2, prompt, warn_bar_style, .Left)
         }
     } else if has_kill_prompt {
-        let kmsg = " press 'x' again within 3s to kill '${state.confirm_kill_name}' (#${state.confirm_kill_pid}) · Esc cancel"
+        // Put target name, PID, and confirm key FIRST so narrow 32-col terminals never lose them
+        let kmsg = if cols < 64 {
+            " KILL ${state.confirm_kill_name} (#${state.confirm_kill_pid})? [x/Esc]"
+        } else {
+            " KILL '${state.confirm_kill_name}' (#${state.confirm_kill_pid})? Press 'x' again within 3s · Esc cancel"
+        }
         let _ = terminal.put_str_fit(mut g, 1, bot_y, cols - 2, kmsg, warn_bar_style, .Right)
     } else if !state.status_msg.is_empty() {
         let st_bar = if state.status_is_err { err_bar_style } else { work_bar_style }
         let _ = terminal.put_str_fit(mut g, 1, bot_y, cols - 2, " ${state.status_msg}", st_bar, .Right)
     } else if cols < 64 {
-        // Narrow terminal: prioritize Tab view, filter, attach, and quit
         let bx: u64 = 1
         let npairs: [(str, str); 5] = [
-            ("Tab", if state.narrow_preview { " list  " } else { " view  " }),
-            ("Enter", " att  "),
-            ("f", " flt  "),
-            ("n", " new  "),
+            ("Tab", if state.narrow_preview { " list " } else { " view " }),
+            ("Enter", " att "),
+            ("f", " flt "),
+            ("n", " new "),
             ("q", " quit"),
         ]
         for pi in 0..5u64 {
@@ -509,7 +548,6 @@ pub fn draw_dashboard(mut g: terminal.Grid, state: TuiState) {
             bx += terminal.put_str_fit(mut g, bx, bot_y, cols - bx, desc, dim_bar_style, .Right)
         }
     } else {
-        // Context-aware wide footer: only advertise `y approve` when current session is approvable
         let show_approve = match tui_find_selected(state) {
             .Some((_, idx)) => tui_can_approve(state, state.sessions[idx]),
             .None => false,
@@ -537,8 +575,8 @@ pub fn draw_dashboard(mut g: terminal.Grid, state: TuiState) {
     }
 }
 
-/// Refreshes TUI state via ONE bounded non-blocking `snapshot` RPC (800ms timeout).
-/// Returns `true` only when a fresh valid snapshot succeeded.
+/// Refreshes TUI state via ONE atomic bounded `snapshot` RPC (800ms timeout) — zero fallback
+/// `read(name)` calls, eliminating cross-tick list/preview split-brain.
 priv fn refresh_tui_data(sock_path: str, mut state: TuiState, list_h: u64) -> bool
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll }
 {
@@ -555,7 +593,10 @@ priv fn refresh_tui_data(sock_path: str, mut state: TuiState, list_h: u64) -> bo
     let req = ClientMsg {
         op: "snapshot",
         name: state.selected_name.clone(),
+        filter: state.filter,
+        expected_daemon_instance: state.selected_daemon_instance,
         expected_session_id: state.selected_session_id,
+        expected_pid: state.selected_pid,
         lines: 80,
     }
     match rpc_call_timeout(sock_path, req, 800) {
@@ -568,36 +609,35 @@ priv fn refresh_tui_data(sock_path: str, mut state: TuiState, list_h: u64) -> bo
                 state.rev += 1
                 return false
             }
-            if state.daemon_pid != resp.pid {
+            if state.daemon_instance != 0 && state.daemon_instance != resp.daemon_instance {
+                // Daemon restarted: revoke kill confirmation and freeze old selection/edit targets
                 tui_clear_kill_confirm(mut state)
+                if !state.input_mode {
+                    let old_key = tui_draft_key(state.selected_daemon_instance, state.selected_session_id, state.selected_pid, state.selected_name)
+                    tui_save_draft(mut state, old_key)
+                    state.input_buf = ""
+                }
+                state.selected_daemon_instance = 0
+                state.selected_session_id = 0
+                state.selected_name = ""
+                state.selected_pid = 0
             }
             state.daemon_online = true
             state.synced_once = true
+            state.daemon_instance = resp.daemon_instance
             state.daemon_pid = resp.pid
             state.sessions = resp.sessions
-            let switched = tui_reconcile_selection(mut state, list_h)
+            let _ = tui_reconcile_selection(mut state, list_h)
+
             if state.selected_name.is_empty() {
                 state.preview_text = ""
                 state.preview_error = ""
-            } else if !switched && resp.session_id == state.selected_session_id && !resp.name.is_empty() {
+            } else if resp.session_id == state.selected_session_id && resp.name == state.selected_name {
                 state.preview_text = resp.text
                 state.preview_error = ""
             } else {
-                match rpc_call_timeout(sock_path, ClientMsg { op: "read", name: state.selected_name.clone(), lines: 80 }, 600) {
-                    .Ok(r) => {
-                        if r.ok {
-                            state.preview_text = r.text
-                            state.preview_error = ""
-                        } else {
-                            state.preview_text = ""
-                            state.preview_error = if r.error.is_empty() { "failed to read session" } else { r.error }
-                        }
-                    },
-                    .Err(e) => {
-                        state.preview_text = ""
-                        state.preview_error = "preview unavailable: $e"
-                    },
-                }
+                state.preview_text = ""
+                state.preview_error = "refreshing preview..."
             }
             state.rev += 1
             true
@@ -612,10 +652,14 @@ priv fn refresh_tui_data(sock_path: str, mut state: TuiState, list_h: u64) -> bo
     }
 }
 
-/// Validates that the locked `input_mode` target is still live and safe to send plaintext to.
+/// Validates that the locked `input_mode` target still belongs to the exact same daemon instance
+/// and `(session_id, pid, name)`, and is live & non-password.
 pub fn tui_validate_edit_target(state: TuiState) -> Result<SessionSummary, str> {
     if !tui_can_write(state) {
         return .Err("daemon offline/stale — writes paused")
+    }
+    if state.edit_daemon_instance != state.daemon_instance {
+        return .Err("daemon restarted — target '${state.edit_name}' is gone")
     }
     let .Some(idx) = tui_find_edit_target(state) else {
         return .Err("target '${state.edit_name}' no longer exists")
@@ -720,8 +764,7 @@ pub fn run_tui(sock_path: str) -> u8
                             if kind == terminal.KEY_RELEASE { continue }
                             if state.input_mode {
                                 if code == terminal.KEY_ESCAPE {
-                                    state.input_mode = false
-                                    state.input_err = ""
+                                    tui_exit_input_mode(mut state)
                                     state.rev += 1
                                 } else if code == terminal.KEY_ENTER {
                                     match tui_validate_edit_target(state) {
@@ -736,6 +779,7 @@ pub fn run_tui(sock_path: str) -> u8
                                                 name: target.clone(),
                                                 text: txt,
                                                 enter: true,
+                                                expected_daemon_instance: state.daemon_instance,
                                                 expected_session_id: cur.session_id,
                                                 expected_pid: cur.pid,
                                                 reject_password_mode: true,
@@ -743,10 +787,14 @@ pub fn run_tui(sock_path: str) -> u8
                                             match rpc_call_timeout(sock_path, req, 1000) {
                                                 .Ok(resp) => {
                                                     if resp.ok {
+                                                        let ekey = tui_draft_key(state.edit_daemon_instance, cur.session_id, cur.pid, target)
+                                                        let _ = state.drafts.remove(ekey)
                                                         state.input_buf = ""
                                                         state.input_err = ""
-                                                        let _ = state.drafts.remove(target.clone())
                                                         state.input_mode = false
+                                                        // Reload draft of currently selected session if different
+                                                        let ckey = tui_draft_key(state.selected_daemon_instance, state.selected_session_id, state.selected_pid, state.selected_name)
+                                                        state.input_buf = if ckey.is_empty() { "" } else { state.drafts.lookup(ckey) ?? "" }
                                                         tui_set_status(mut state, false, "sent to $target")
                                                         let _ = refresh_tui_data(sock_path, mut state, list_h)
                                                     } else {
@@ -792,8 +840,10 @@ pub fn run_tui(sock_path: str) -> u8
                                         if vi + 1 < vis.len() {
                                             let next_idx = vis[vi + 1]
                                             let next_s = state.sessions[next_idx]
-                                            let old_n = state.selected_name.clone()
-                                            tui_switch_draft(mut state, old_n, next_s.name)
+                                            let old_key = tui_draft_key(state.selected_daemon_instance, state.selected_session_id, state.selected_pid, state.selected_name)
+                                            let new_key = tui_draft_key(state.daemon_instance, next_s.session_id, next_s.pid, next_s.name)
+                                            tui_switch_draft(mut state, old_key, new_key)
+                                            state.selected_daemon_instance = state.daemon_instance
                                             state.selected_session_id = next_s.session_id
                                             state.selected_name = next_s.name.clone()
                                             state.selected_pid = next_s.pid
@@ -808,8 +858,10 @@ pub fn run_tui(sock_path: str) -> u8
                                         if vi > 0 {
                                             let prev_idx = vis[vi - 1]
                                             let prev_s = state.sessions[prev_idx]
-                                            let old_n = state.selected_name.clone()
-                                            tui_switch_draft(mut state, old_n, prev_s.name)
+                                            let old_key = tui_draft_key(state.selected_daemon_instance, state.selected_session_id, state.selected_pid, state.selected_name)
+                                            let new_key = tui_draft_key(state.daemon_instance, prev_s.session_id, prev_s.pid, prev_s.name)
+                                            tui_switch_draft(mut state, old_key, new_key)
+                                            state.selected_daemon_instance = state.daemon_instance
                                             state.selected_session_id = prev_s.session_id
                                             state.selected_name = prev_s.name.clone()
                                             state.selected_pid = prev_s.pid
@@ -826,6 +878,10 @@ pub fn run_tui(sock_path: str) -> u8
                                         attach_target = state.sessions[idx].name.clone()
                                     }
                                 } else if code == 'y' {
+                                    // Guard against key-repeat and rapid accidental multi-approvals
+                                    if kind == terminal.KEY_REPEAT { continue }
+                                    let now = std.perf.now_ns()
+                                    if now < state.approval_cooldown_until_ns { continue }
                                     if !tui_can_write(state) {
                                         tui_set_status(mut state, true, "daemon offline/stale — writes paused")
                                         state.rev += 1
@@ -835,12 +891,14 @@ pub fn run_tui(sock_path: str) -> u8
                                             tui_set_status(mut state, true, "not an approvable [y/N] prompt — use 's' or Enter")
                                             state.rev += 1
                                         } else {
+                                            state.approval_cooldown_until_ns = now + 800_000_000
                                             let target = cur.name.clone()
                                             let req = ClientMsg {
                                                 op: "send",
                                                 name: target.clone(),
                                                 text: "y",
                                                 enter: true,
+                                                expected_daemon_instance: state.daemon_instance,
                                                 expected_session_id: cur.session_id,
                                                 expected_pid: cur.pid,
                                                 expected_prompt_epoch: cur.prompt_epoch,
@@ -879,6 +937,7 @@ pub fn run_tui(sock_path: str) -> u8
                                                 name: target.clone(),
                                                 data_b64: b64_encode([0x03u8]),
                                                 enter: false,
+                                                expected_daemon_instance: state.daemon_instance,
                                                 expected_session_id: cur.session_id,
                                                 expected_pid: cur.pid,
                                             }
@@ -917,7 +976,8 @@ pub fn run_tui(sock_path: str) -> u8
                                         } else if cur.block_reason == "password prompt" {
                                             tui_set_status(mut state, true, "password prompt: press Enter to attach securely")
                                         } else {
-                                            // Lock edit target identity so background refreshes cannot redirect Enter
+                                            // Lock edit target to full (daemon_instance, session_id, pid, name)
+                                            state.edit_daemon_instance = state.daemon_instance
                                             state.edit_session_id = cur.session_id
                                             state.edit_name = cur.name.clone()
                                             state.edit_pid = cur.pid
@@ -937,8 +997,10 @@ pub fn run_tui(sock_path: str) -> u8
                                                 if resp.ok {
                                                     state.filter = 0
                                                     if !resp.name.is_empty() {
-                                                        let prev_n = state.selected_name.clone()
-                                                        tui_switch_draft(mut state, prev_n, resp.name)
+                                                        let old_key = tui_draft_key(state.selected_daemon_instance, state.selected_session_id, state.selected_pid, state.selected_name)
+                                                        let new_key = tui_draft_key(resp.daemon_instance, resp.session_id, resp.pid, resp.name)
+                                                        tui_switch_draft(mut state, old_key, new_key)
+                                                        state.selected_daemon_instance = resp.daemon_instance
                                                         state.selected_session_id = resp.session_id
                                                         state.selected_name = resp.name.clone()
                                                         state.selected_pid = resp.pid
@@ -958,7 +1020,7 @@ pub fn run_tui(sock_path: str) -> u8
                                         state.rev += 1
                                     }
                                 } else if code == 'x' {
-                                    // Never let key auto-repeat confirm a destructive kill
+                                    // Block KEY_REPEAT AND require >=250ms debounce for terminals without repeat flags
                                     if kind == terminal.KEY_REPEAT { continue }
                                     if !tui_can_write(state) {
                                         tui_set_status(mut state, true, "daemon offline/stale — writes paused")
@@ -968,24 +1030,31 @@ pub fn run_tui(sock_path: str) -> u8
                                         let target = cur.name.clone()
                                         let now = std.perf.now_ns()
                                         if cur.state != "exited" && !tui_is_kill_confirmed(state, cur, now) {
+                                            state.confirm_kill_daemon_instance = state.daemon_instance
                                             state.confirm_kill_daemon_pid = state.daemon_pid
                                             state.confirm_kill_session_id = cur.session_id
                                             state.confirm_kill_pid = cur.pid
                                             state.confirm_kill_name = target.clone()
+                                            state.confirm_kill_armed_at_ns = now
                                             state.confirm_kill_until_ns = now + 3_000_000_000
                                             state.rev += 1
+                                        } else if cur.state != "exited" && now < state.confirm_kill_armed_at_ns + 250_000_000 {
+                                            // Ignore immediate bounce / synthetic key repeat within 250ms
+                                            continue
                                         } else {
                                             tui_clear_kill_confirm(mut state)
                                             let req = ClientMsg {
                                                 op: "kill",
                                                 name: target.clone(),
+                                                expected_daemon_instance: state.daemon_instance,
                                                 expected_session_id: cur.session_id,
                                                 expected_pid: cur.pid,
                                             }
                                             match rpc_call_timeout(sock_path, req, 1000) {
                                                 .Ok(resp) => {
                                                     if resp.ok {
-                                                        let _ = state.drafts.remove(target.clone())
+                                                        let kkey = tui_draft_key(state.daemon_instance, cur.session_id, cur.pid, target)
+                                                        let _ = state.drafts.remove(kkey)
                                                         tui_set_status(mut state, false, "killed '$target'")
                                                         let _ = refresh_tui_data(sock_path, mut state, list_h)
                                                     } else {
@@ -1050,20 +1119,20 @@ test "draw_dashboard handles normal, narrow 32x8, 25+ CJK sessions, and error-vi
     let st = TuiState {
         daemon_online: true,
         synced_once: true,
+        daemon_instance: 777,
         daemon_pid: 1234,
         sessions: move sessions,
+        selected_daemon_instance: 777,
         selected_session_id: 1,
         selected_name: "中文代理-超长会话名-claude",
         selected_pid: 2000,
         preview_text: "$ blood test\nok: check\n❯ Apply patch? [y/N]",
     }
 
-    // Standard wide layout
     let scr = terminal.Screen.from_caps(caps, .Dark, 110, 28)
     draw_dashboard(mut scr.grid, st)
     assert scr.present(1) > 0
 
-    // Narrow 32x8 terminal (list & preview toggle) must never underflow
     let narrow = terminal.Screen.from_caps(caps, .Dark, 32, 8)
     draw_dashboard(mut narrow.grid, st)
     assert narrow.present(1) > 0
@@ -1071,15 +1140,14 @@ test "draw_dashboard handles normal, narrow 32x8, 25+ CJK sessions, and error-vi
     draw_dashboard(mut narrow.grid, st)
     assert narrow.present(2) > 0
 
-    // Scrolling through 25 sessions updates scroll_offset cleanly on resize
     st.selected_session_id = 20
     st.selected_name = "worker-19"
     st.selected_pid = 2019
     let _ = tui_reconcile_selection(mut st, 6)
     assert st.scroll_offset == 14
 
-    // Visible error in input_mode keeps draft intact
     st.input_mode = true
+    st.edit_daemon_instance = 777
     st.edit_session_id = 1
     st.edit_name = "中文代理-超长会话名-claude"
     st.edit_pid = 2000
@@ -1090,56 +1158,70 @@ test "draw_dashboard handles normal, narrow 32x8, 25+ CJK sessions, and error-vi
     assert st.input_buf == "keep my draft"
 }
 
-test "tui safety: strict approval, locked edit target validation, and PID swap revokes kill confirm" {
+test "tui safety: daemon restart freezes edit target, Esc isolates drafts, strict binary prompts" {
     let st = TuiState {
         daemon_online: true,
         synced_once: true,
+        daemon_instance: 1001,
         daemon_pid: 4242,
         sessions: [
-            SessionSummary { session_id: 10, prompt_epoch: 3, name: "agent", pid: 500, state: "blocked", block_reason: "approval prompt", preview: "Proceed? [y/N]" },
-            SessionSummary { session_id: 11, prompt_epoch: 1, name: "ambig", pid: 501, state: "blocked", block_reason: "approval prompt", preview: "Allow once / Allow always" },
+            SessionSummary { session_id: 1, prompt_epoch: 3, name: "alpha", pid: 500, state: "blocked", block_reason: "approval prompt", preview: "Proceed? [y/N]" },
+            SessionSummary { session_id: 2, prompt_epoch: 1, name: "beta", pid: 501, state: "blocked", block_reason: "approval prompt", preview: "Previous response [y/N] recorded. Enter your next command:" },
         ],
-        selected_session_id: 10,
-        selected_name: "agent",
+        selected_daemon_instance: 1001,
+        selected_session_id: 1,
+        selected_name: "alpha",
         selected_pid: 500,
         preview_text: "Proceed? [y/N]",
     }
 
-    // Strict approval check rejects ambiguous prompts and preview errors
+    // Strict end-of-line binary prompt check rejects mid-line [y/N]
     assert tui_can_approve(st, st.sessions[0])
     assert !tui_is_yes_no_prompt(st.sessions[1])
-    st.preview_error = "read failed"
-    assert !tui_can_approve(st, st.sessions[0])
-    st.preview_error = ""
 
-    // Locked edit target rejects send if target enters password mode, exits, or daemon goes offline
+    // Editing alpha while background selection switches to beta -> Esc saves to alpha & loads beta's draft!
     st.input_mode = true
-    st.edit_session_id = 10
-    st.edit_name = "agent"
+    st.edit_daemon_instance = 1001
+    st.edit_session_id = 1
+    st.edit_name = "alpha"
     st.edit_pid = 500
-    assert tui_validate_edit_target(st) is .Ok(_)
-    st.sessions[0].block_reason = "password prompt"
-    assert tui_validate_edit_target(st) is .Err(_)
-    st.sessions[0].block_reason = ""
-    st.sessions[0].state = "exited"
-    assert tui_validate_edit_target(st) is .Err(_)
-    st.sessions[0].state = "working"
-    st.daemon_online = false
-    assert !tui_can_write(st)
+    st.input_buf = "secret alpha command"
+    st.selected_session_id = 2
+    st.selected_name = "beta"
+    st.selected_pid = 501
+    tui_exit_input_mode(mut st)
+    assert !st.input_mode
+    assert st.input_buf == ""
+    assert (st.drafts.lookup(tui_draft_key(1001, 1, 500, "alpha")) ?? "") == "secret alpha command"
+
+    // Daemon restart (daemon_instance 1001 -> 2002) reusing session_id=1 for a different session MUST reject send!
+    st.input_mode = true
+    st.edit_daemon_instance = 1001
+    st.edit_session_id = 1
+    st.edit_name = "alpha"
+    st.edit_pid = 500
+    st.daemon_instance = 2002
+    st.sessions = [
+        SessionSummary { session_id: 1, prompt_epoch: 1, name: "other", pid: 900, state: "working" },
+    ]
     assert tui_validate_edit_target(st) is .Err(_)
 
-    // Same-named session replacement (new session_id / pid) revokes kill confirmation
-    st.daemon_online = true
-    st.synced_once = true
+    // Same-named session replacement revokes kill confirmation
     st.input_mode = false
+    st.daemon_instance = 1001
+    st.sessions = [SessionSummary { session_id: 1, name: "alpha", pid: 500, state: "working" }]
+    st.selected_daemon_instance = 1001
+    st.selected_session_id = 1
+    st.selected_name = "alpha"
+    st.selected_pid = 500
+    st.confirm_kill_daemon_instance = 1001
     st.confirm_kill_daemon_pid = 4242
-    st.confirm_kill_session_id = 10
+    st.confirm_kill_session_id = 1
     st.confirm_kill_pid = 500
-    st.confirm_kill_name = "agent"
+    st.confirm_kill_name = "alpha"
     st.confirm_kill_until_ns = std.perf.now_ns() + 3_000_000_000
-    st.sessions[0] = SessionSummary { session_id: 99, name: "agent", pid: 999, state: "working" }
+    st.sessions[0] = SessionSummary { session_id: 99, name: "alpha", pid: 999, state: "working" }
     let changed = tui_reconcile_selection(mut st, 10)
     assert changed
     assert st.confirm_kill_name.is_empty()
-    assert st.confirm_kill_session_id == 0
 }

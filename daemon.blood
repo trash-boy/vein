@@ -630,6 +630,31 @@ priv fn auto_session_name(sessions: Vec<Session>) -> str {
     }
 }
 
+priv fn make_daemon_instance(started_ns: u64, pid: u32) -> u64 needs { std.sys.Random } {
+    let rand_bytes: Vec<u8> = try { std.sys.Random.bytes(8)? } catch { std.os.Errno { .. } => Vec.new<u8>() }
+    if rand_bytes.len() == 8 {
+        let acc: u64 = 0
+        for i in 0..8u64 {
+            acc = (acc << 8) | rand_bytes[i].to_u64()
+        }
+        if acc != 0 {
+            return acc
+        }
+    }
+    let fb = started_ns ^ (pid.to_u64() << 32) ^ 0x9e3779b97f4a7c15u64
+    if fb == 0 { 1 } else { fb }
+}
+
+priv fn daemon_matches_filter(filter: u64, st: str) -> bool {
+    if filter == 1 {
+        st == "blocked"
+    } else if filter == 2 {
+        st == "working" || st == "starting" || st == "idle"
+    } else {
+        true
+    }
+}
+
 /// Handles one decoded `ClientMsg` from client `fd`. Returns `true` if daemon should shut down.
 priv fn handle_client_msg(
     mut sessions: Vec<Session>,
@@ -639,11 +664,12 @@ priv fn handle_client_msg(
     mut c: ClientConn,
     msg: ClientMsg,
     started_ns: u64,
+    daemon_instance: u64,
     mut next_id: u64,
 ) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let now_ns = std.perf.now_ns()
 
-    // Attached-mode frames first
+    // Attached-mode frames first — writing interactive input MUST revoke pending prompt_epoch
     if msg.op == "input" {
         let target_name = match c.mode {
             .Attached { session_name } => session_name.clone(),
@@ -663,7 +689,14 @@ priv fn handle_client_msg(
                     match move handle {
                         .Some(p) => {
                             let p_mut = move p
-                            pty.Pty.write_all(mut p_mut, decoded) ?? ()
+                            let wr: Result<(), std.sys.IoError> = try pty.Pty.write_all(mut p_mut, decoded)
+                            if wr is .Ok(()) {
+                                s.last_output_ns = now_ns
+                                s.prompt_epoch += 1
+                                if s.machine.state != AgentState.Exited {
+                                    s.machine = step_machine(s.machine, .OutputBurst)
+                                }
+                            }
                             put_pty_back(mut s.pty_handle, move p_mut)
                         },
                         .None => (),
@@ -710,6 +743,7 @@ priv fn handle_client_msg(
             ok: true,
             kind: "pong",
             version: VEIN_VERSION,
+            daemon_instance: daemon_instance,
             pid: std.sys.Process.pid(),
             uptime_ms: uptime_ms,
             text: "$count_s",
@@ -718,7 +752,7 @@ priv fn handle_client_msg(
     }
 
     if msg.op == "shutdown" {
-        queue_msg(mut c, ServerMsg { ok: true, kind: "shutdown" })
+        queue_msg(mut c, ServerMsg { ok: true, kind: "shutdown", daemon_instance: daemon_instance })
         return true
     }
 
@@ -728,32 +762,62 @@ priv fn handle_client_msg(
         for i in 0..view_s.len() {
             list.push(session_summary(view_s[i], now_ns))
         }
-        queue_msg(mut c, ServerMsg { ok: true, kind: "ls", sessions: move list })
+        queue_msg(mut c, ServerMsg { ok: true, kind: "ls", daemon_instance: daemon_instance, sessions: move list })
         return false
     }
 
     if msg.op == "snapshot" {
         let uptime_ms = if now_ns >= started_ns { (now_ns - started_ns) / 1_000_000 } else { 0 }
         let list = Vec.new<SessionSummary>()
+        let view_s = Vec.view_linear(sessions)
+        let read_lines = if msg.lines > 0 { msg.lines } else { 40 }
+        let same_daemon = msg.expected_daemon_instance == 0 || msg.expected_daemon_instance == daemon_instance
+
+        // Build full list and atomically resolve the exact (or fallback first-matching) preview
+        let exact_idx: Option<u64> = .None
+        let first_vis_idx: Option<u64> = .None
+        for i in 0..view_s.len() {
+            let sum = session_summary(view_s[i], now_ns)
+            let vis = daemon_matches_filter(msg.filter, sum.state)
+            if vis {
+                if first_vis_idx is .None {
+                    first_vis_idx = .Some(i)
+                }
+                if same_daemon && exact_idx is .None {
+                    if msg.expected_session_id > 0 {
+                        if view_s[i].session_id == msg.expected_session_id
+                            && (msg.expected_pid == 0 || view_s[i].pid == msg.expected_pid)
+                            && (msg.name.is_empty() || view_s[i].name == msg.name)
+                        {
+                            exact_idx = .Some(i)
+                        }
+                    } else if !msg.name.is_empty()
+                        && view_s[i].name == msg.name
+                        && (msg.expected_pid == 0 || view_s[i].pid == msg.expected_pid)
+                    {
+                        exact_idx = .Some(i)
+                    }
+                }
+            }
+            list.push(move sum)
+        }
+        let chosen_idx: Option<u64> = match exact_idx {
+            .Some(idx) => .Some(idx),
+            .None => first_vis_idx,
+        }
         let read_name = ""
         let read_text = ""
         let read_sid: u64 = 0
-        let view_s = Vec.view_linear(sessions)
-        let read_lines = if msg.lines > 0 { msg.lines } else { 40 }
-        for i in 0..view_s.len() {
-            list.push(session_summary(view_s[i], now_ns))
-            let match_by_id = msg.expected_session_id > 0 && view_s[i].session_id == msg.expected_session_id
-            let match_by_name = msg.expected_session_id == 0 && !msg.name.is_empty() && view_s[i].name == msg.name
-            if match_by_id || match_by_name {
-                read_name = view_s[i].name.clone()
-                read_sid = view_s[i].session_id
-                read_text = tail_lines(view_s[i].term.format_plain(500), read_lines)
-            }
+        if chosen_idx is .Some(ci) {
+            read_name = view_s[ci].name.clone()
+            read_sid = view_s[ci].session_id
+            read_text = tail_lines(view_s[ci].term.format_plain(500), read_lines)
         }
         queue_msg(mut c, ServerMsg {
             ok: true,
             kind: "snapshot",
             version: VEIN_VERSION,
+            daemon_instance: daemon_instance,
             pid: std.sys.Process.pid(),
             uptime_ms: uptime_ms,
             session_id: read_sid,
@@ -833,6 +897,7 @@ priv fn handle_client_msg(
                 queue_msg(mut c, ServerMsg {
                     ok: true,
                     kind: "started",
+                    daemon_instance: daemon_instance,
                     session_id: sid,
                     name: name,
                     pid: pid,
@@ -883,6 +948,10 @@ priv fn handle_client_msg(
     }
 
     if msg.op == "send" {
+        if msg.expected_daemon_instance > 0 && msg.expected_daemon_instance != daemon_instance {
+            queue_msg(mut c, server_err("daemon instance changed — send rejected"))
+            return false
+        }
         let payload = if !msg.data_b64.is_empty() {
             try { b64_decode(msg.data_b64)? } catch { std.Malformed { .. } => Vec.new<u8>() }
         } else {
@@ -903,24 +972,45 @@ priv fn handle_client_msg(
                     write_err = "session '${msg.name}' identity changed — send rejected"
                 } else if msg.expected_pid > 0 && s.pid != msg.expected_pid {
                     write_err = "session '${msg.name}' pid changed — send rejected"
-                } else if msg.expected_prompt_epoch > 0 && (s.machine.state != AgentState.Blocked || s.prompt_epoch != msg.expected_prompt_epoch) {
-                    write_err = "prompt changed or no longer waiting for approval"
-                } else if msg.reject_password_mode && s.machine.block_reason == BlockReason.PasswordPrompt {
-                    write_err = "session entered password prompt — use attach"
                 } else {
                     let handle = std.mem.replace(mut s.pty_handle, .None)
                     match move handle {
                         .Some(p) => {
                             let p_mut = move p
-                            let wr: Result<(), std.sys.IoError> = try pty.Pty.write_all(mut p_mut, payload)
-                            if wr is .Err(_) {
-                                write_err = "failed to write to session PTY"
-                            } else {
-                                s.last_output_ns = now_ns
+                            if pty.Pty.try_wait(mut p_mut) is .Some(st) {
+                                s.exit_code = exit_code_of(st)
+                                if s.pty_fd >= 0 {
+                                    std.sys.Poll.deregister(mut poll, s.pty_fd) ?? ()
+                                    s.pty_fd = -1
+                                }
+                                let _ = pty.Pty.close(move p_mut)
                                 s.prompt_epoch += 1
-                                s.machine = step_machine(s.machine, .OutputBurst)
+                                s.machine = step_machine(s.machine, .ProcessExited)
+                                write_err = "session '${msg.name}' has already exited"
+                            } else {
+                                // Live kernel PTY line_mode check eliminates password-switch race window
+                                let live_pw = pty.LineMode.is_password_prompt(pty.Pty.line_mode(p_mut))
+                                if msg.reject_password_mode && (live_pw || s.machine.block_reason == BlockReason.PasswordPrompt) {
+                                    write_err = "session entered password prompt — use attach"
+                                } else if msg.expected_prompt_epoch > 0
+                                    && (live_pw
+                                        || s.machine.state != AgentState.Blocked
+                                        || s.machine.block_reason != BlockReason.ApprovalPrompt
+                                        || s.prompt_epoch != msg.expected_prompt_epoch)
+                                {
+                                    write_err = "prompt changed or no longer waiting for approval"
+                                } else {
+                                    let wr: Result<(), std.sys.IoError> = try pty.Pty.write_all(mut p_mut, payload)
+                                    if wr is .Err(_) {
+                                        write_err = "failed to write to session PTY"
+                                    } else {
+                                        s.last_output_ns = now_ns
+                                        s.prompt_epoch += 1
+                                        s.machine = step_machine(s.machine, .OutputBurst)
+                                    }
+                                }
+                                put_pty_back(mut s.pty_handle, move p_mut)
                             }
-                            put_pty_back(mut s.pty_handle, move p_mut)
                         },
                         .None => write_err = "session '${msg.name}' has already exited",
                     }
@@ -939,7 +1029,7 @@ priv fn handle_client_msg(
         } else if !write_err.is_empty() {
             queue_msg(mut c, server_err(write_err))
         } else {
-            queue_msg(mut c, ServerMsg { ok: true, kind: "sent", name: msg.name.clone() })
+            queue_msg(mut c, ServerMsg { ok: true, kind: "sent", daemon_instance: daemon_instance, name: msg.name.clone() })
         }
         return false
     }
@@ -991,6 +1081,10 @@ priv fn handle_client_msg(
     }
 
     if msg.op == "signal" {
+        if msg.expected_daemon_instance > 0 && msg.expected_daemon_instance != daemon_instance {
+            queue_msg(mut c, server_err("daemon instance changed — signal aborted"))
+            return false
+        }
         let sig = parse_signal(msg.signal)
         let found = false
         let kept = Vec.new_linear<Session>()
@@ -1002,7 +1096,9 @@ priv fn handle_client_msg(
                 match move handle {
                     .Some(p) => {
                         let p_mut = move p
-                        pty.Pty.signal(mut p_mut, sig) ?? ()
+                        if (try pty.Pty.signal(mut p_mut, sig)) is .Ok(()) {
+                            s.prompt_epoch += 1
+                        }
                         put_pty_back(mut s.pty_handle, move p_mut)
                     },
                     .None => (),
@@ -1016,7 +1112,7 @@ priv fn handle_client_msg(
         }
         drop_empty_sessions(move kept)
         if found {
-            queue_msg(mut c, ServerMsg { ok: true, kind: "signaled", name: msg.name.clone() })
+            queue_msg(mut c, ServerMsg { ok: true, kind: "signaled", daemon_instance: daemon_instance, name: msg.name.clone() })
         } else {
             queue_msg(mut c, server_err("session '${msg.name}' not found"))
         }
@@ -1024,6 +1120,10 @@ priv fn handle_client_msg(
     }
 
     if msg.op == "kill" {
+        if msg.expected_daemon_instance > 0 && msg.expected_daemon_instance != daemon_instance {
+            queue_msg(mut c, server_err("daemon instance changed — kill aborted"))
+            return false
+        }
         let killed: u64 = 0
         let kill_err = ""
         let kept = Vec.new_linear<Session>()
@@ -1204,6 +1304,7 @@ priv fn process_client_inbox(
     fd: i32,
     mut c: ClientConn,
     started_ns: u64,
+    daemon_instance: u64,
     mut next_id: u64,
 ) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let want_shutdown = false
@@ -1223,7 +1324,7 @@ priv fn process_client_inbox(
             let parsed: Result<ClientMsg, std.json.Bad> = try decode_client_line(line)
             match parsed {
                 .Ok(req) => {
-                    if handle_client_msg(mut sessions, mut conns, mut poll, fd, mut c, req, started_ns, mut next_id) {
+                    if handle_client_msg(mut sessions, mut conns, mut poll, fd, mut c, req, started_ns, daemon_instance, mut next_id) {
                         want_shutdown = true
                     }
                 },
@@ -1259,7 +1360,7 @@ priv fn prepare_socket_path(sock_path: str) needs { std.sys.Fs, std.sys.Unix, st
 
 /// Runs the foreground Vein daemon bound to `sock_path` until `shutdown`, `SIGTERM`, or `SIGINT`.
 pub fn run_daemon(sock_path: str) -> u8
-    needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random }
 {
     std.sys.Process.ignore_sigpipe()
     let prep: Result<(), std.sys.IoError> = try prepare_socket_path(sock_path)
@@ -1304,6 +1405,7 @@ pub fn run_daemon(sock_path: str) -> u8
     }
 
     let started_ns = std.perf.now_ns()
+    let daemon_instance = make_daemon_instance(started_ns, std.sys.Process.pid())
     let next_id: u64 = 0
     let sessions = Vec.new_linear<Session>()
     let conns = Map.new<i32, ClientConn>()
@@ -1373,7 +1475,7 @@ pub fn run_daemon(sock_path: str) -> u8
                 if ev.readable {
                     match sock_read_some(cfd, mut c.inbox) {
                         .Moved(_) => {
-                            if process_client_inbox(mut sessions, mut conns, mut poll, cfd, mut c, started_ns, mut next_id) {
+                            if process_client_inbox(mut sessions, mut conns, mut poll, cfd, mut c, started_ns, daemon_instance, mut next_id) {
                                 running = false
                             }
                             still_open = flush_conn(mut poll, cfd, mut c)

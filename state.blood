@@ -144,6 +144,53 @@ pub fn last_non_empty_line(text: str) -> str {
     ""
 }
 
+/// Checks if ASCII string `s` ends with `suffix` (case-insensitive ASCII).
+priv fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    let slen = s.len()
+    let nlen = suffix.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > slen {
+        return false
+    }
+    let start = slen - nlen
+    for i in 0..nlen {
+        let sb = s.byte(start + i)
+        let sl = if sb >= 'A' && sb <= 'Z' { sb + 32 } else { sb }
+        let nb = suffix.byte(i)
+        let nl = if nb >= 'A' && nb <= 'Z' { nb + 32 } else { nb }
+        if sl != nl {
+            return false
+        }
+    }
+    true
+}
+
+/// Strictly checks whether a prompt line ends with an explicit binary yes/no token
+/// (`[y/n]`, `(y/n)`, `[yes/no]`, `(yes/no)`), ignoring only trailing spaces and colons.
+/// Prevents false positives like `"Previous response [y/N] recorded. Enter your next command:"`.
+pub fn is_binary_yes_no_prompt(line: str) -> bool {
+    let trimmed = line.trim()
+    let end = trimmed.len()
+    while end > 0 {
+        let b = trimmed.byte(end - 1)
+        if b == ' ' || b == '\t' || b == ':' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if end == 0 {
+        return false
+    }
+    let norm = trimmed[0..end]
+    ends_with_ascii_ci(norm, "[y/n]")
+        || ends_with_ascii_ci(norm, "(y/n)")
+        || ends_with_ascii_ci(norm, "[yes/no]")
+        || ends_with_ascii_ci(norm, "(yes/no)")
+}
+
 /// Inspects the last few non-empty lines of a terminal screen for approval/confirmation prompts
 /// commonly emitted by coding agents (Claude Code, Codex, OpenCode, interactive CLIs).
 pub fn detect_prompt_hint(tail_text: str) -> BlockReason {
@@ -163,9 +210,7 @@ pub fn detect_prompt_hint(tail_text: str) -> BlockReason {
             return .PasswordPrompt
         }
         // Approval / confirmation prompts (Claude Code, Codex, git, sudo, apt, brew, etc.)
-        if contains_ascii_ci(line, "[y/n]")
-            || contains_ascii_ci(line, "(y/n)")
-            || contains_ascii_ci(line, "[yes/no]")
+        if is_binary_yes_no_prompt(line)
             || contains_ascii_ci(line, "do you want to proceed")
             || contains_ascii_ci(line, "allow once")
             || contains_ascii_ci(line, "allow always")
