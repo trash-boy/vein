@@ -272,6 +272,72 @@ while time.time() < deadline and not seen_exited:
 assert seen_exited, "natural EOF exit MUST deliver kind=='exited' to attached client"
 nat_s.close()
 
+# 5c. Same-connection kill/send exit MUST unbind current Attached connection and reject follow-up op=input
+self_s_info = rpc({"op": "run", "name": "self-kill", "program": "/bin/sh", "args": ["-c", "sleep 5"]})
+assert self_s_info["ok"], self_s_info
+self_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+self_s.settimeout(3.0)
+self_s.connect(sock_path)
+self_s.sendall((json.dumps({"op": "attach", "name": "self-kill", "rows": 24, "cols": 80, "expected_daemon_instance": di, "expected_session_id": self_s_info["session_id"], "expected_pid": self_s_info["pid"]}) + "\n").encode("utf-8"))
+sbuf = b""
+while b"\n" not in sbuf:
+    sbuf += self_s.recv(8192)
+_, sbuf = sbuf.split(b"\n", 1)
+# Send kill on the SAME attached connection, then immediately attempt op=input
+self_s.sendall((json.dumps({"op": "kill", "name": "self-kill", "expected_daemon_instance": di, "expected_session_id": self_s_info["session_id"], "expected_pid": self_s_info["pid"]}) + "\n").encode("utf-8"))
+self_s.sendall((json.dumps({"op": "input", "name": "self-kill", "data_b64": base64.b64encode(b"x\r").decode("ascii")}) + "\n").encode("utf-8"))
+seen_self_exited = False
+seen_input_rejected = False
+dl = time.time() + 3.0
+while time.time() < dl and not (seen_self_exited and seen_input_rejected):
+    chunk = self_s.recv(8192)
+    if not chunk:
+        break
+    sbuf += chunk
+    while b"\n" in sbuf:
+        ln, sbuf = sbuf.split(b"\n", 1)
+        if ln.strip():
+            m = json.loads(ln.decode("utf-8"))
+            if m.get("kind") == "exited":
+                seen_self_exited = True
+            if not m.get("ok") and "active attached" in m.get("error", ""):
+                seen_input_rejected = True
+assert seen_self_exited and seen_input_rejected, f"same-connection unbind failed: exited={seen_self_exited} rej={seen_input_rejected}"
+self_s.close()
+
+# 5d. Same-connection `send` detecting child exit via try_wait MUST also unbind & notify current Attached connection
+ss_info = rpc({"op": "run", "name": "self-send-exit", "program": "/bin/sh", "args": ["-c", "(sleep 1 &); exit 0"]})
+assert ss_info["ok"], ss_info
+ss = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+ss.settimeout(3.0)
+ss.connect(sock_path)
+ss.sendall((json.dumps({"op": "attach", "name": "self-send-exit", "rows": 24, "cols": 80, "expected_daemon_instance": di, "expected_session_id": ss_info["session_id"], "expected_pid": ss_info["pid"]}) + "\n").encode("utf-8"))
+ssbuf = b""
+while b"\n" not in ssbuf:
+    ssbuf += ss.recv(8192)
+_, ssbuf = ssbuf.split(b"\n", 1)
+time.sleep(0.03)
+ss.sendall((json.dumps({"op": "send", "name": "self-send-exit", "text": "hi", "enter": True, "expected_daemon_instance": di, "expected_session_id": ss_info["session_id"], "expected_pid": ss_info["pid"]}) + "\n").encode("utf-8"))
+ss.sendall((json.dumps({"op": "input", "name": "self-send-exit", "data_b64": base64.b64encode(b"x\r").decode("ascii")}) + "\n").encode("utf-8"))
+ss_exited = False
+ss_input_rej = False
+dl2 = time.time() + 3.0
+while time.time() < dl2 and not (ss_exited and ss_input_rej):
+    chunk = ss.recv(8192)
+    if not chunk:
+        break
+    ssbuf += chunk
+    while b"\n" in ssbuf:
+        ln, ssbuf = ssbuf.split(b"\n", 1)
+        if ln.strip():
+            m = json.loads(ln.decode("utf-8"))
+            if m.get("kind") == "exited":
+                ss_exited = True
+            if not m.get("ok") and "active attached" in m.get("error", ""):
+                ss_input_rej = True
+assert ss_exited and ss_input_rej, f"same-connection send-exit unbind failed: exited={ss_exited} rej={ss_input_rej}"
+ss.close()
+
 # Old identity kill on recreated session MUST fail!
 assert not rpc({"op": "kill", "name": "race-att", "expected_daemon_instance": di, "expected_session_id": att_sess["session_id"], "expected_pid": att_sess["pid"]})["ok"]
 

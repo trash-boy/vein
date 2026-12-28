@@ -1015,14 +1015,19 @@ priv fn handle_client_msg(
                                 s.prompt_epoch += 1
                                 s.machine = step_machine(s.machine, .ProcessExited)
                                 let preview = last_non_empty_line(s.term.format_plain(0))
-                                broadcast_attached(mut conns, mut poll, s.session_id, true, ServerMsg {
+                                let exited_msg = ServerMsg {
                                     ok: true,
                                     kind: "exited",
                                     session_id: s.session_id,
                                     name: s.name.clone(),
                                     state: "exited",
                                     exit_code: s.exit_code,
-                                })
+                                }
+                                if c.mode is .Attached { session_id: csid, .. } && csid == s.session_id {
+                                    c.mode = .Rpc
+                                    queue_msg(mut c, exited_msg)
+                                }
+                                broadcast_attached(mut conns, mut poll, s.session_id, true, exited_msg)
                                 broadcast_event(mut conns, mut poll, EventPayload {
                                     event: "exited", session: s.name.clone(), state: "exited", exit_code: s.exit_code, detail: preview.clone(),
                                 })
@@ -1216,14 +1221,19 @@ priv fn handle_client_msg(
 
         for i in 0..killed_list.len() {
             let (ksid, kn) = killed_list[i]
-            broadcast_attached(mut conns, mut poll, ksid, true, ServerMsg {
+            let exited_msg = ServerMsg {
                 ok: true,
                 kind: "exited",
                 session_id: ksid,
                 name: kn.clone(),
                 state: "exited",
                 exit_code: -1,
-            })
+            }
+            if c.mode is .Attached { session_id: csid, .. } && csid == ksid {
+                c.mode = .Rpc
+                queue_msg(mut c, exited_msg)
+            }
+            broadcast_attached(mut conns, mut poll, ksid, true, exited_msg)
             broadcast_event(mut conns, mut poll, EventPayload { event: "killed", session: kn.clone(), state: "exited" })
             wake_waiters_for(mut conns, mut poll, kn, .Exited, .None, -1, "", "", now_ns, true)
         }
