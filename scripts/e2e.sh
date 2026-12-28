@@ -202,6 +202,7 @@ assert not rpc({"op": "kill", "name": "guarded", "expected_daemon_instance": di,
 assert not rpc({"op": "signal", "name": "guarded", "signal": "INT", "expected_daemon_instance": di, "expected_session_id": sess["session_id"] + 99, "expected_pid": sess["pid"]})["ok"]
 assert not rpc({"op": "signal", "name": "guarded", "signal": "INT", "expected_daemon_instance": di, "expected_session_id": sess["session_id"], "expected_pid": sess["pid"] + 9999})["ok"]
 assert not rpc({"op": "attach", "name": "guarded", "expected_daemon_instance": di, "expected_session_id": sess["session_id"] + 99, "expected_pid": sess["pid"]})["ok"]
+assert not rpc({"op": "attach", "name": "guarded", "expected_daemon_instance": di, "expected_session_id": sess["session_id"], "expected_pid": sess["pid"] + 9999})["ok"]
 
 # 3. Exact (daemon_instance, session_id, pid, prompt_epoch) succeeds, and immediate REPLAY fails
 good_app = rpc({"op": "send", "name": "guarded", "text": "y", "enter": True, "expected_daemon_instance": di, "expected_session_id": sess["session_id"], "expected_pid": sess["pid"], "expected_prompt_epoch": sess["prompt_epoch"]})
@@ -235,15 +236,41 @@ after_quiet = [x for x in rpc({"op": "snapshot", "name": "race-att", "lines": 20
 assert after_quiet["state"] != "blocked", f"consumed prompt MUST NOT reactivate without new output: {after_quiet}"
 
 # 5. Kill `race-att` while old `att_s` socket is STILL OPEN, recreate same-named `race-att`,
-#    send input on stale `att_s` -> MUST NOT leak bytes into the newly recreated session!
+#    send BOTH unnamed AND named `input` on stale `att_s` -> MUST be rejected and NEVER leak into recreated session!
 assert rpc({"op": "kill", "name": "race-att", "expected_daemon_instance": di, "expected_session_id": att_sess["session_id"], "expected_pid": att_sess["pid"]})["ok"]
 recreated = rpc({"op": "run", "name": "race-att", "program": "/bin/sh", "args": ["-c", "read leak; echo LEAKED:$leak; sleep 5"]})
 assert recreated["ok"] and recreated["session_id"] != att_sess["session_id"], recreated
-att_s.sendall((json.dumps({"op": "input", "data_b64": base64.b64encode(b"POISON\r").decode("ascii")}) + "\n").encode("utf-8"))
+att_s.sendall((json.dumps({"op": "input", "data_b64": base64.b64encode(b"POISON1\r").decode("ascii")}) + "\n").encode("utf-8"))
+att_s.sendall((json.dumps({"op": "input", "name": "race-att", "data_b64": base64.b64encode(b"POISON2\r").decode("ascii")}) + "\n").encode("utf-8"))
 time.sleep(0.2)
 rec_snap = rpc({"op": "snapshot", "name": "race-att", "lines": 20})
-assert "LEAKED:POISON" not in rec_snap["text"], f"stale attach socket leaked into recreated session: {rec_snap}"
+assert "LEAKED:" not in rec_snap["text"], f"stale attach socket leaked into recreated session: {rec_snap}"
 att_s.close()
+
+# 5b. Natural exit (EOF) MUST send `kind == "exited"` and unbind attached client cleanly
+nat = rpc({"op": "run", "name": "nat-exit", "program": "/bin/sh", "args": ["-c", "sleep 0.25; echo NAT_BYE; exit 0"]})
+assert nat["ok"], nat
+nat_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+nat_s.settimeout(3.0)
+nat_s.connect(sock_path)
+nat_s.sendall((json.dumps({"op": "attach", "name": "nat-exit", "rows": 24, "cols": 80, "expected_daemon_instance": di, "expected_session_id": nat["session_id"], "expected_pid": nat["pid"]}) + "\n").encode("utf-8"))
+seen_exited = False
+nbuf = b""
+deadline = time.time() + 3.0
+while time.time() < deadline and not seen_exited:
+    chunk = nat_s.recv(8192)
+    if not chunk:
+        break
+    nbuf += chunk
+    while b"\n" in nbuf:
+        line, nbuf = nbuf.split(b"\n", 1)
+        if line.strip():
+            msg = json.loads(line.decode("utf-8"))
+            if msg.get("kind") == "exited":
+                seen_exited = True
+                break
+assert seen_exited, "natural EOF exit MUST deliver kind=='exited' to attached client"
+nat_s.close()
 
 # Old identity kill on recreated session MUST fail!
 assert not rpc({"op": "kill", "name": "race-att", "expected_daemon_instance": di, "expected_session_id": att_sess["session_id"], "expected_pid": att_sess["pid"]})["ok"]

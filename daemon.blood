@@ -478,7 +478,8 @@ priv fn refresh_session(
         s.prompt_epoch += 1
         let preview = last_non_empty_line(plain)
 
-        if just_exited {
+        let entered_exited = just_exited || (next_state == AgentState.Exited && prev_state != AgentState.Exited)
+        if entered_exited {
             broadcast_attached(mut conns, mut poll, s.session_id, true, ServerMsg {
                 ok: true,
                 kind: "exited",
@@ -688,23 +689,26 @@ priv fn handle_client_msg(
 ) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let now_ns = std.perf.now_ns()
 
-    // Attached-mode frames first — matched strictly by session_id when attached, and revokes prompt_epoch + consumes prompt
+    // Attached-mode frames first — strictly require an active `.Attached` connection bound to session_id
     if msg.op == "input" {
-        let (target_sid, target_name) = match c.mode {
-            .Attached { session_id, session_name } => (session_id, session_name.clone()),
-            _ => (msg.expected_session_id, msg.name.clone()),
+        let target_sid: u64 = match c.mode {
+            .Attached { session_id, .. } => session_id,
+            _ => 0u64,
+        }
+        if target_sid == 0 {
+            queue_msg(mut c, server_err("input requires an active attached session"))
+            return false
         }
         let decoded = try {
             b64_decode(msg.data_b64)?
         } catch {
             std.Malformed { .. } => Vec.new<u8>(),
         }
-        if decoded.len() > 0 && (target_sid > 0 || !target_name.is_empty()) {
+        if decoded.len() > 0 {
             let kept = Vec.new_linear<Session>()
             while !Vec.is_empty_linear(sessions) {
                 let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
-                let matched = if target_sid > 0 { s.session_id == target_sid } else { s.name == target_name }
-                if matched {
+                if s.session_id == target_sid {
                     let handle = std.mem.replace(mut s.pty_handle, .None)
                     match move handle {
                         .Some(p) => {
@@ -1010,6 +1014,20 @@ priv fn handle_client_msg(
                                 let _ = pty.Pty.close(move p_mut)
                                 s.prompt_epoch += 1
                                 s.machine = step_machine(s.machine, .ProcessExited)
+                                let preview = last_non_empty_line(s.term.format_plain(0))
+                                broadcast_attached(mut conns, mut poll, s.session_id, true, ServerMsg {
+                                    ok: true,
+                                    kind: "exited",
+                                    session_id: s.session_id,
+                                    name: s.name.clone(),
+                                    state: "exited",
+                                    exit_code: s.exit_code,
+                                })
+                                broadcast_event(mut conns, mut poll, EventPayload {
+                                    event: "exited", session: s.name.clone(), state: "exited", exit_code: s.exit_code, detail: preview.clone(),
+                                })
+                                let scroll_plain = s.term.format_plain(200)
+                                wake_waiters_for(mut conns, mut poll, s.name, .Exited, .None, s.exit_code, scroll_plain, preview, now_ns, false)
                                 write_err = "session '${msg.name}' has already exited"
                             } else {
                                 // Live kernel PTY line_mode check eliminates password-switch race window
