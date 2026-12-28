@@ -167,13 +167,15 @@ pub fn rpc_call_bounded(sock_path: str, req: ClientMsg, timeout_ms: u64) -> Resu
     std.sys.Poll.register(mut poll, raw_fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
     let buf = std.bytes.Bytes.with_capacity(4096)
     let reply_opt: Option<str> = loop {
+        if buf.len() > 2_097_152 { break .None }
         let nl = std.bytes.find_byte(buf, 0, buf.len(), '\n')
         if nl < buf.len() {
+            if nl > 2_097_152 { break .None }
             let span = std.bytes.Span { off: 0u32, len: nl.to_u32() }
             let txt: Option<str> = try { .Some(std.bytes.to_str(buf.view_span(span))?.trim()) } catch { std.Malformed { .. } => .None }
             break txt
         }
-        if buf.len() >= 2_097_152 || std.perf.now_ns() >= deadline_ns {
+        if std.perf.now_ns() >= deadline_ns {
             break .None
         }
         let sf = std.os.from_raw(raw_fd)

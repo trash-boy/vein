@@ -21,6 +21,7 @@ priv enum ConnMode {
         deadline_ns: u64,
     },
     Attached {
+        session_id: u64,
         session_name: str,
     },
     Subscribed {
@@ -47,6 +48,8 @@ priv fn ClientConn.new() -> ClientConn {
 priv struct Session {
     session_id: u64,
     prompt_epoch: u64,
+    prompt_consumed: bool,
+    prompt_consumed_at_bytes: u64,
     name: str,
     program: str,
     cwd: str,
@@ -244,18 +247,21 @@ priv fn session_summary(s: Session, now_ns: u64) -> SessionSummary {
     }
 }
 
-/// Sends a message to every connected client currently attached to `session_name`.
+/// Sends a message to every connected client currently attached to `session_id`.
+/// If `unbind` is true (e.g., on exit or kill), immediately clears `.Attached` mode on those
+/// connections so stale unclosed sockets can never write into a recreated same-named session.
 priv fn broadcast_attached(
     mut conns: Map<i32, ClientConn>,
     mut poll: std.sys.Poller,
-    session_name: str,
+    session_id: u64,
+    unbind: bool,
     msg: ServerMsg,
 ) needs { std.sys.Poll, std.sys.Net } {
     let fds = Vec.new<i32>()
     conns.for_each { fd, c =>
         match c.mode {
-            .Attached { session_name: target } => {
-                if target == session_name {
+            .Attached { session_id: target_sid, .. } => {
+                if target_sid == session_id {
                     fds.push(fd)
                 }
             },
@@ -266,6 +272,9 @@ priv fn broadcast_attached(
     for i in 0..fds.len() {
         let fd = fds[i]
         let .Some(c) = conns.remove(fd) else { continue }
+        if unbind {
+            c.mode = .Rpc
+        }
         push_str_bytes(mut c.outbox, line)
         if flush_conn(mut poll, fd, mut c) {
             conns.insert(fd, move c)
@@ -441,7 +450,13 @@ priv fn refresh_session(
     let exited = s.pty_handle is .None
     let quiet_ms = if now_ns >= s.last_output_ns { (now_ns - s.last_output_ns) / 1_000_000 } else { 0 }
     let plain = s.term.format_plain(0)
-    let hint = detect_prompt_hint(plain)
+    let raw_hint = detect_prompt_hint(plain)
+    // Suppress stale approval/input prompt cues if already consumed and no new PTY output arrived
+    let hint = if s.prompt_consumed && s.total_bytes == s.prompt_consumed_at_bytes && raw_hint != BlockReason.PasswordPrompt {
+        BlockReason.None
+    } else {
+        raw_hint
+    }
     let (next_state, next_reason) = classify_activity(ActivityInput {
         exited: exited,
         is_password_mode: is_pw,
@@ -464,9 +479,10 @@ priv fn refresh_session(
         let preview = last_non_empty_line(plain)
 
         if just_exited {
-            broadcast_attached(mut conns, mut poll, s.name, ServerMsg {
+            broadcast_attached(mut conns, mut poll, s.session_id, true, ServerMsg {
                 ok: true,
                 kind: "exited",
+                session_id: s.session_id,
                 name: s.name.clone(),
                 state: "exited",
                 exit_code: s.exit_code,
@@ -475,9 +491,10 @@ priv fn refresh_session(
                 event: "exited", session: s.name.clone(), state: "exited", exit_code: s.exit_code, detail: preview.clone(),
             })
         } else {
-            broadcast_attached(mut conns, mut poll, s.name, ServerMsg {
+            broadcast_attached(mut conns, mut poll, s.session_id, false, ServerMsg {
                 ok: true,
                 kind: "state",
+                session_id: s.session_id,
                 name: s.name.clone(),
                 state: next_state.label(),
                 block_reason: next_reason.label(),
@@ -541,6 +558,7 @@ priv fn drain_pty_session(
                 s.total_bytes += chunk.len()
                 s.last_output_ns = now_ns
                 s.has_output = true
+                s.prompt_consumed = false
                 s.prompt_epoch += 1
                 if s.machine.state != AgentState.Exited {
                     s.machine = step_machine(s.machine, .OutputBurst)
@@ -567,9 +585,10 @@ priv fn drain_pty_session(
 
                 // Stream raw PTY bytes to attached clients
                 let b64 = b64_encode(chunk.view_of())
-                broadcast_attached(mut conns, mut poll, s.name, ServerMsg {
+                broadcast_attached(mut conns, mut poll, s.session_id, false, ServerMsg {
                     ok: true,
                     kind: "output",
+                    session_id: s.session_id,
                     name: s.name.clone(),
                     data_b64: b64,
                 })
@@ -592,12 +611,12 @@ priv fn drain_pty_session(
     refresh_session(mut s, now_ns, mut poll, mut conns)
 }
 
-/// Decrements attached count on a named session when a client detaches or disconnects.
-priv fn mark_session_detached(mut sessions: Vec<Session>, target_name: str) needs { pty.PtySys, std.os.Libc } {
+/// Decrements attached count on a session (matched strictly by `session_id`) when a client detaches or disconnects.
+priv fn mark_session_detached(mut sessions: Vec<Session>, target_sid: u64) needs { pty.PtySys, std.os.Libc } {
     let kept = Vec.new_linear<Session>()
     while !Vec.is_empty_linear(sessions) {
         let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
-        if s.name == target_name {
+        if s.session_id == target_sid {
             s.machine = step_machine(s.machine, .DetachClient)
         }
         Vec.push_linear(mut kept, move s)
@@ -669,22 +688,23 @@ priv fn handle_client_msg(
 ) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let now_ns = std.perf.now_ns()
 
-    // Attached-mode frames first — writing interactive input MUST revoke pending prompt_epoch
+    // Attached-mode frames first — matched strictly by session_id when attached, and revokes prompt_epoch + consumes prompt
     if msg.op == "input" {
-        let target_name = match c.mode {
-            .Attached { session_name } => session_name.clone(),
-            _ => msg.name.clone(),
+        let (target_sid, target_name) = match c.mode {
+            .Attached { session_id, session_name } => (session_id, session_name.clone()),
+            _ => (msg.expected_session_id, msg.name.clone()),
         }
         let decoded = try {
             b64_decode(msg.data_b64)?
         } catch {
             std.Malformed { .. } => Vec.new<u8>(),
         }
-        if decoded.len() > 0 {
+        if decoded.len() > 0 && (target_sid > 0 || !target_name.is_empty()) {
             let kept = Vec.new_linear<Session>()
             while !Vec.is_empty_linear(sessions) {
                 let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
-                if s.name == target_name {
+                let matched = if target_sid > 0 { s.session_id == target_sid } else { s.name == target_name }
+                if matched {
                     let handle = std.mem.replace(mut s.pty_handle, .None)
                     match move handle {
                         .Some(p) => {
@@ -693,6 +713,8 @@ priv fn handle_client_msg(
                             if wr is .Ok(()) {
                                 s.last_output_ns = now_ns
                                 s.prompt_epoch += 1
+                                s.prompt_consumed = true
+                                s.prompt_consumed_at_bytes = s.total_bytes
                                 if s.machine.state != AgentState.Exited {
                                     s.machine = step_machine(s.machine, .OutputBurst)
                                 }
@@ -714,15 +736,15 @@ priv fn handle_client_msg(
     }
 
     if msg.op == "detach" {
-        let detached_name = match c.mode {
-            .Attached { session_name } => session_name.clone(),
-            _ => "",
+        let (detached_sid, detached_name) = match c.mode {
+            .Attached { session_id, session_name } => (session_id, session_name.clone()),
+            _ => (0u64, ""),
         }
-        if !detached_name.is_empty() {
-            mark_session_detached(mut sessions, detached_name)
+        if detached_sid > 0 {
+            mark_session_detached(mut sessions, detached_sid)
             c.mode = .Rpc
             broadcast_event(mut conns, mut poll, EventPayload { event: "detached", session: detached_name.clone() })
-            queue_msg(mut c, ServerMsg { ok: true, kind: "detached", name: detached_name })
+            queue_msg(mut c, ServerMsg { ok: true, kind: "detached", session_id: detached_sid, name: detached_name })
         } else {
             queue_msg(mut c, ServerMsg { ok: true, kind: "detached" })
         }
@@ -872,6 +894,8 @@ priv fn handle_client_msg(
                 let sess = Session {
                     session_id: sid,
                     prompt_epoch: 1,
+                    prompt_consumed: false,
+                    prompt_consumed_at_bytes: 0,
                     name: name.clone(),
                     program: prog.clone(),
                     cwd: cwd.clone(),
@@ -1006,6 +1030,8 @@ priv fn handle_client_msg(
                                     } else {
                                         s.last_output_ns = now_ns
                                         s.prompt_epoch += 1
+                                        s.prompt_consumed = true
+                                        s.prompt_consumed_at_bytes = s.total_bytes
                                         s.machine = step_machine(s.machine, .OutputBurst)
                                     }
                                 }
@@ -1035,12 +1061,12 @@ priv fn handle_client_msg(
     }
 
     if msg.op == "resize" {
-        let target_name = if !msg.name.is_empty() {
-            msg.name.clone()
+        let (target_sid, target_name) = if !msg.name.is_empty() {
+            (msg.expected_session_id, msg.name.clone())
         } else {
             match c.mode {
-                .Attached { session_name } => session_name.clone(),
-                _ => "",
+                .Attached { session_id, session_name } => (session_id, session_name.clone()),
+                _ => (0u64, ""),
             }
         }
         let rows: u16 = if msg.rows > 0 { msg.rows } else { 24 }
@@ -1049,7 +1075,8 @@ priv fn handle_client_msg(
         let kept = Vec.new_linear<Session>()
         while !Vec.is_empty_linear(sessions) {
             let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
-            if s.name == target_name {
+            let matched = if target_sid > 0 { s.session_id == target_sid } else { s.name == target_name }
+            if matched {
                 found = true
                 s.rows = rows
                 s.cols = cols
@@ -1087,21 +1114,32 @@ priv fn handle_client_msg(
         }
         let sig = parse_signal(msg.signal)
         let found = false
+        let sig_err = ""
         let kept = Vec.new_linear<Session>()
         while !Vec.is_empty_linear(sessions) {
             let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
             if s.name == msg.name {
                 found = true
-                let handle = std.mem.replace(mut s.pty_handle, .None)
-                match move handle {
-                    .Some(p) => {
-                        let p_mut = move p
-                        if (try pty.Pty.signal(mut p_mut, sig)) is .Ok(()) {
-                            s.prompt_epoch += 1
-                        }
-                        put_pty_back(mut s.pty_handle, move p_mut)
-                    },
-                    .None => (),
+                if msg.expected_session_id > 0 && s.session_id != msg.expected_session_id {
+                    sig_err = "session '${msg.name}' identity changed — signal aborted"
+                } else if msg.expected_pid > 0 && s.pid != msg.expected_pid {
+                    sig_err = "session '${msg.name}' pid changed — signal aborted"
+                } else {
+                    let handle = std.mem.replace(mut s.pty_handle, .None)
+                    match move handle {
+                        .Some(p) => {
+                            let p_mut = move p
+                            if (try pty.Pty.signal(mut p_mut, sig)) is .Ok(()) {
+                                s.prompt_epoch += 1
+                                s.prompt_consumed = true
+                                s.prompt_consumed_at_bytes = s.total_bytes
+                            } else {
+                                sig_err = "failed to deliver signal to session PTY"
+                            }
+                            put_pty_back(mut s.pty_handle, move p_mut)
+                        },
+                        .None => sig_err = "session '${msg.name}' has already exited",
+                    }
                 }
             }
             Vec.push_linear(mut kept, move s)
@@ -1111,10 +1149,12 @@ priv fn handle_client_msg(
             Vec.push_linear(mut sessions, move s)
         }
         drop_empty_sessions(move kept)
-        if found {
-            queue_msg(mut c, ServerMsg { ok: true, kind: "signaled", daemon_instance: daemon_instance, name: msg.name.clone() })
-        } else {
+        if !found {
             queue_msg(mut c, server_err("session '${msg.name}' not found"))
+        } else if !sig_err.is_empty() {
+            queue_msg(mut c, server_err(sig_err))
+        } else {
+            queue_msg(mut c, ServerMsg { ok: true, kind: "signaled", daemon_instance: daemon_instance, name: msg.name.clone() })
         }
         return false
     }
@@ -1127,11 +1167,11 @@ priv fn handle_client_msg(
         let killed: u64 = 0
         let kill_err = ""
         let kept = Vec.new_linear<Session>()
-        let killed_names = Vec.new<str>()
+        let killed_list = Vec.new<(u64, str)>()
         while !Vec.is_empty_linear(sessions) {
             let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
             if msg.all {
-                killed_names.push(s.name.clone())
+                killed_list.push((s.session_id, s.name.clone()))
                 close_session(move s, true, mut poll)
                 killed += 1
             } else if s.name == msg.name {
@@ -1142,7 +1182,7 @@ priv fn handle_client_msg(
                     kill_err = "session '${msg.name}' pid changed — kill aborted"
                     Vec.push_linear(mut kept, move s)
                 } else {
-                    killed_names.push(s.name.clone())
+                    killed_list.push((s.session_id, s.name.clone()))
                     close_session(move s, true, mut poll)
                     killed += 1
                 }
@@ -1156,11 +1196,12 @@ priv fn handle_client_msg(
         }
         drop_empty_sessions(move kept)
 
-        for i in 0..killed_names.len() {
-            let kn = killed_names[i]
-            broadcast_attached(mut conns, mut poll, kn, ServerMsg {
+        for i in 0..killed_list.len() {
+            let (ksid, kn) = killed_list[i]
+            broadcast_attached(mut conns, mut poll, ksid, true, ServerMsg {
                 ok: true,
                 kind: "exited",
+                session_id: ksid,
                 name: kn.clone(),
                 state: "exited",
                 exit_code: -1,
@@ -1234,7 +1275,13 @@ priv fn handle_client_msg(
     }
 
     if msg.op == "attach" {
+        if msg.expected_daemon_instance > 0 && msg.expected_daemon_instance != daemon_instance {
+            queue_msg(mut c, server_err("daemon instance changed — attach aborted"))
+            return false
+        }
         let found = false
+        let attach_err = ""
+        let matched_sid: u64 = 0
         let snap_b64 = ""
         let st_label = ""
         let br_label = ""
@@ -1244,25 +1291,32 @@ priv fn handle_client_msg(
             let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
             if s.name == msg.name {
                 found = true
-                if msg.rows > 0 && msg.cols > 0 {
-                    s.rows = msg.rows
-                    s.cols = msg.cols
-                    s.term.resize(msg.rows.to_u64(), msg.cols.to_u64())
-                    let handle = std.mem.replace(mut s.pty_handle, .None)
-                    match move handle {
-                        .Some(p) => {
-                            pty.Pty.resize(p, pty.WinSize.new(msg.rows, msg.cols)) ?? ()
-                            put_pty_back(mut s.pty_handle, move p)
-                        },
-                        .None => (),
+                if msg.expected_session_id > 0 && s.session_id != msg.expected_session_id {
+                    attach_err = "session '${msg.name}' identity changed — attach aborted"
+                } else if msg.expected_pid > 0 && s.pid != msg.expected_pid {
+                    attach_err = "session '${msg.name}' pid changed — attach aborted"
+                } else {
+                    matched_sid = s.session_id
+                    if msg.rows > 0 && msg.cols > 0 {
+                        s.rows = msg.rows
+                        s.cols = msg.cols
+                        s.term.resize(msg.rows.to_u64(), msg.cols.to_u64())
+                        let handle = std.mem.replace(mut s.pty_handle, .None)
+                        match move handle {
+                            .Some(p) => {
+                                pty.Pty.resize(p, pty.WinSize.new(msg.rows, msg.cols)) ?? ()
+                                put_pty_back(mut s.pty_handle, move p)
+                            },
+                            .None => (),
+                        }
                     }
+                    s.machine = step_machine(s.machine, .AttachClient)
+                    let snap = s.term.format_vt(0)
+                    snap_b64 = b64_encode(std.bytes.of_str(snap))
+                    st_label = s.machine.state.label()
+                    br_label = s.machine.block_reason.label()
+                    ec = s.exit_code
                 }
-                s.machine = step_machine(s.machine, .AttachClient)
-                let snap = s.term.format_vt(0)
-                snap_b64 = b64_encode(std.bytes.of_str(snap))
-                st_label = s.machine.state.label()
-                br_label = s.machine.block_reason.label()
-                ec = s.exit_code
             }
             Vec.push_linear(mut kept, move s)
         }
@@ -1276,13 +1330,19 @@ priv fn handle_client_msg(
             queue_msg(mut c, server_err("session '${msg.name}' not found"))
             return false
         }
-        c.mode = .Attached { session_name: msg.name.clone() }
+        if !attach_err.is_empty() {
+            queue_msg(mut c, server_err(attach_err))
+            return false
+        }
+        c.mode = .Attached { session_id: matched_sid, session_name: msg.name.clone() }
         broadcast_event(mut conns, mut poll, EventPayload {
             event: "attached", session: msg.name.clone(), state: st_label.clone(), block_reason: br_label.clone(), exit_code: ec,
         })
         queue_msg(mut c, ServerMsg {
             ok: true,
             kind: "attached",
+            daemon_instance: daemon_instance,
+            session_id: matched_sid,
             name: msg.name.clone(),
             state: st_label,
             block_reason: br_label,
@@ -1495,7 +1555,7 @@ pub fn run_daemon(sock_path: str) -> u8
                     conns.insert(cfd, move c)
                 } else {
                     match c.mode {
-                        .Attached { session_name } => mark_session_detached(mut sessions, session_name),
+                        .Attached { session_id, .. } => mark_session_detached(mut sessions, session_id),
                         _ => (),
                     }
                     std.sys.Poll.deregister(mut poll, cfd) ?? ()
