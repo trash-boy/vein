@@ -1,9 +1,42 @@
-/// Native GPU desktop monitor window for Vein (`namespace vein_ui`), built with Blood's
-/// `pkg/ui` and `pkg/ui/app`. Connects to the local `vein` Unix-socket daemon to display live
-/// coding-agent sessions, surface `blocked` prompts, preview clean VT output, and send replies.
+/// Native GPU desktop cockpit for Vein (`namespace vein_ui`), built with Blood's `pkg/ui` and
+/// `pkg/ui/app`. Connects to the local `vein` Unix-socket daemon with bounded non-blocking RPC
+/// timeouts, contextual approval actions, per-session drafts, two-step kill confirmation, and
+/// distinct online / offline / stale connection states.
 namespace vein_ui
 
 pub const VEIN_UI_VERSION: str = "0.1.0"
+
+@derive(Copy, Eq, Hash)
+priv enum WinId {
+    Main,
+}
+
+/// Live connection state between `vein-ui` and the local `vein` daemon.
+@derive(Copy, Eq, Show)
+pub enum ConnState {
+    Offline,
+    Online,
+    Disconnected,
+}
+
+/// Conservative action classification derived from `block_reason` and the terminal tail.
+@derive(Copy, Eq, Show)
+pub enum PromptAction {
+    None,
+    YesNo,
+    Continue,
+    Password,
+    Reply,
+}
+
+/// Visual tone for transient user feedback in the status bar.
+@derive(Copy, Eq, Show)
+pub enum FeedbackTone {
+    None,
+    Info,
+    Ok,
+    Error,
+}
 
 @derive(std.Json, Eq, Show)
 pub struct SessionSummary {
@@ -40,6 +73,7 @@ priv struct ServerMsg {
     ok: bool = true,
     kind: str = "",
     error: str = "",
+    name: str = "",
     pid: u32 = 0,
     text: str = "",
     sessions: Vec<SessionSummary> = [],
@@ -58,19 +92,68 @@ priv fn default_socket_path() -> str needs { std.sys.Env } {
     "/tmp/vein/vein.sock"
 }
 
+/// Performs a bounded-timeout (1.5s) Unix-socket NDJSON RPC so a stalled daemon cannot freeze UI.
 priv fn rpc_call(sock_path: str, req: ClientMsg) -> Result<ServerMsg, str>
-    needs { std.sys.Unix, std.sys.Net }
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll }
 {
     let conn_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(sock_path)
     let .Ok(fd) = move conn_res else {
         return .Err("daemon not running")
     }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("failed to configure socket")
+    }
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let .Ok(poll) = move poll_res else {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("failed to open poller")
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    let deadline_ns = std.perf.now_ns() + 1_500_000_000
+    let ready = Vec.with_capacity<std.sys.PollEvent>(4)
+
+    // Send request with bounded write deadline
     let line = std.json.encode(req)
     line.push("\n")
-    if (try std.sys.Net.send(fd, std.bytes.of_str(line))) is .Err(_) {
-        std.sys.Net.close_quiet(move fd)
-        return .Err("write failed")
+    let tx = std.bytes.Bytes.with_capacity(line.len())
+    tx.push_str(line)
+    let sent: u64 = 0
+    let write_ok = loop {
+        if sent >= tx.len() {
+            break true
+        }
+        let sf = std.os.from_raw(raw_fd)
+        let wr: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(sf, tx, sent)
+        let _ = std.os.into_raw(move sf)
+        match wr {
+            .Ok(n) => {
+                if n == 0 { break false }
+                sent += n
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    let now = std.perf.now_ns()
+                    if now >= deadline_ns { break false }
+                    std.sys.Poll.register(mut poll, raw_fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) ?? ()
+                    let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(deadline_ns - now)) ?? 0
+                    std.sys.Poll.deregister(mut poll, raw_fd) ?? ()
+                    continue
+                }
+                if e.kind is .Other(code) && code == std.os.EINTR { continue }
+                break false
+            },
+        }
     }
+    if !write_ok {
+        std.sys.Poll.close(mut poll) ?? ()
+        let cf = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move cf)
+        return .Err("connection lost while sending")
+    }
+
+    // Read one NDJSON reply line with bounded read deadline
+    std.sys.Poll.register(mut poll, raw_fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
     let buf = std.bytes.Bytes.with_capacity(4096)
     let reply_opt: Option<str> = loop {
         let nl = std.bytes.find_byte(buf, 0, buf.len(), '\n')
@@ -79,43 +162,146 @@ priv fn rpc_call(sock_path: str, req: ClientMsg) -> Result<ServerMsg, str>
             let txt: Option<str> = try { .Some(std.bytes.to_str(buf.view_span(span))?.trim()) } catch { std.Malformed { .. } => .None }
             break txt
         }
-        let rd: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, 8192)
+        let sf = std.os.from_raw(raw_fd)
+        let rd: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(sf, mut buf, 8192)
+        let _ = std.os.into_raw(move sf)
         match rd {
             .Ok(n) => if n == 0 { break .None },
             .Err(e) => {
+                if e.kind is .WouldBlock {
+                    let now = std.perf.now_ns()
+                    if now >= deadline_ns { break .None }
+                    let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(deadline_ns - now)) ?? 0
+                    continue
+                }
                 if e.kind is .Other(code) && code == std.os.EINTR { continue }
                 break .None
             },
         }
     }
-    std.sys.Net.close_quiet(move fd)
-    let .Some(rline) = reply_opt else { return .Err("closed") }
-    try { .Ok(std.json.decode<ServerMsg>(rline)?) } catch { std.json.Bad { .. } => .Err("bad json") }
+
+    std.sys.Poll.deregister(mut poll, raw_fd) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    let cf = std.os.from_raw(raw_fd)
+    std.sys.Net.close_quiet(move cf)
+
+    let .Some(rline) = reply_opt else { return .Err("timed out or connection closed") }
+    try { .Ok(std.json.decode<ServerMsg>(rline)?) } catch { std.json.Bad { .. } => .Err("malformed daemon reply") }
 }
 
 /// Interactive application state for `vein-ui`.
 pub struct AppState {
     pub sock_path: str = "",
     pub demo: bool = false,
-    pub daemon_online: bool = false,
+    pub conn_state: ConnState = ConnState.Offline,
     pub daemon_pid: u32 = 0,
     pub sessions: Vec<SessionSummary> = [],
-    pub selected: u64 = 0,
+    pub selected_name: str = "",
+    pub selected_pid: u32 = 0,
+    /// Sidebar filter: 0 = All, 1 = Blocked, 2 = Active (working/starting/idle).
+    pub filter: u64 = 0,
     pub preview_lines: Vec<str> = [],
+    pub preview_error: str = "",
+    pub drafts: Map<str, str> = Map.new<str, str>(),
     pub input_text: str = "",
-    pub status_note: str = "",
+    pub feedback: str = "",
+    pub feedback_tone: FeedbackTone = FeedbackTone.None,
+    pub feedback_at_ns: u64 = 0,
+    pub confirm_kill_target: str = "",
+    pub confirm_kill_until_ns: u64 = 0,
+    pub approval_cooldown_until_ns: u64 = 0,
 }
 
 pub enum Msg {
     Tick,
     Refresh,
     Select(u64),
+    SelectPrev,
+    SelectNext,
+    SetFilter(u64),
+    JumpBlocked,
     InputChanged(str),
     SendInput,
+    ClearInput,
     ApproveYes,
+    DenyNo,
+    SendContinue,
+    SendKey(str),
     SendCtrlC,
     SpawnShell,
     KillSelected,
+}
+
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    let last = hlen - nlen
+    for i in 0..=last {
+        let ok = loop (j: u64 = 0) {
+            if j == nlen { break true }
+            let hb = haystack.byte(i + j)
+            let hl = if hb >= 'A' && hb <= 'Z' { hb + 32 } else { hb }
+            let nb = needle.byte(j)
+            let nl = if nb >= 'A' && nb <= 'Z' { nb + 32 } else { nb }
+            if hl != nl { break false }
+            continue(j + 1)
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Conservatively determines what contextual action should be offered for a blocked session.
+pub fn resolve_prompt_action(state: str, block_reason: str, preview: str) -> PromptAction {
+    if state != "blocked" {
+        return .None
+    }
+    if block_reason == "password prompt" {
+        return .Password
+    }
+    if contains_ascii_ci(preview, "press enter to continue") {
+        return .Continue
+    }
+    if block_reason == "approval prompt"
+        && (contains_ascii_ci(preview, "[y/n]")
+            || contains_ascii_ci(preview, "(y/n)")
+            || contains_ascii_ci(preview, "[yes/no]")
+            || contains_ascii_ci(preview, "do you want to proceed")
+            || contains_ascii_ci(preview, "confirm?")
+            || contains_ascii_ci(preview, "continue?"))
+    {
+        return .YesNo
+    }
+    .Reply
+}
+
+/// Extracts a concise contextual request summary from the terminal tail when clearly structured
+/// (e.g., `Tool Request: ...`), falling back to a conservative prompt description.
+priv fn extract_prompt_context(cur: SessionSummary, lines: Vec<str>) -> (str, str) {
+    let tool_req = ""
+    let question = ""
+    let n = lines.len()
+    let start = if n > 8 { n - 8 } else { 0 }
+    for i in start..n {
+        let t = lines[i].trim()
+        if t.starts_with("Tool Request:") {
+            tool_req = t[13..t.len()].trim()
+        } else if t.ends_with("?") && !t.starts_with("❯") && !contains_ascii_ci(t, "[y/n]") {
+            question = t.clone()
+        }
+    }
+    if !question.is_empty() && !tool_req.is_empty() {
+        return (question, tool_req)
+    }
+    if !tool_req.is_empty() {
+        return ("Approval requested", tool_req)
+    }
+    if !cur.preview.is_empty() {
+        return ("Awaiting confirmation", cur.preview.clone())
+    }
+    ("Awaiting input", "Inspect terminal output below before replying.")
 }
 
 priv fn split_preview_lines(text: str, max_lines: u64) -> Vec<str> {
@@ -132,12 +318,158 @@ priv fn split_preview_lines(text: str, max_lines: u64) -> Vec<str> {
     out
 }
 
-/// Builds a rich demo state showcasing Vein's multi-agent dashboard.
+/// Display-width-aware single-line truncation using Unicode character widths and `…`.
+pub fn truncate_display(s: str, max_cols: u64) -> str {
+    if max_cols == 0 || std.text.str_width(s) <= max_cols {
+        return s.clone()
+    }
+    let budget = if max_cols > 1 { max_cols - 1 } else { 1 }
+    let out = ""
+    let used: u64 = 0
+    for ch in std.text.chars(s) {
+        let cw = std.text.char_width(ch)
+        if used + cw > budget {
+            break
+        }
+        std.text.push_char(mut out, ch)
+        used += cw
+    }
+    out.push("…")
+    out
+}
+
+priv fn format_bytes(n: u64) -> str {
+    if n >= 1_048_576 {
+        let mb = n / 1_048_576
+        let rem = (n % 1_048_576) / 104_858
+        "$mb.${rem} MB"
+    } else if n >= 1024 {
+        let kb = n / 1024
+        let rem = (n % 1024) / 103
+        "$kb.${rem} KB"
+    } else {
+        "$n B"
+    }
+}
+
+priv fn format_uptime(ms: u64) -> str {
+    let sec = ms / 1000
+    if sec >= 3600 {
+        let h = sec / 3600
+        let m = (sec % 3600) / 60
+        let m_pad = if m < 10 { "0$m" } else { "$m" }
+        "${h}h ${m_pad}m"
+    } else if sec >= 60 {
+        let m = sec / 60
+        let s = sec % 60
+        let s_pad = if s < 10 { "0$s" } else { "$s" }
+        "${m}m ${s_pad}s"
+    } else {
+        "${sec}s"
+    }
+}
+
+priv fn matches_filter(filter: u64, st: str) -> bool {
+    if filter == 1 {
+        st == "blocked"
+    } else if filter == 2 {
+        st == "working" || st == "starting" || st == "idle"
+    } else {
+        true
+    }
+}
+
+priv fn filtered_indices(sessions: Vec<SessionSummary>, filter: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..sessions.len() {
+        if matches_filter(filter, sessions[i].state) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn find_selected_index(s: AppState) -> Option<u64> {
+    if s.selected_name.is_empty() {
+        return .None
+    }
+    let vis = filtered_indices(s.sessions, s.filter)
+    // Prefer exact (name, pid) match inside visible list
+    for vi in 0..vis.len() {
+        let idx = vis[vi]
+        if s.sessions[idx].name == s.selected_name && s.sessions[idx].pid == s.selected_pid {
+            return .Some(idx)
+        }
+    }
+    // Fallback to name match inside visible list
+    for vi in 0..vis.len() {
+        let idx = vis[vi]
+        if s.sessions[idx].name == s.selected_name {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn switch_draft(mut s: AppState, old_name: str, new_name: str) {
+    if old_name == new_name {
+        return
+    }
+    if !old_name.is_empty() {
+        if s.input_text.is_empty() {
+            let _ = s.drafts.remove(old_name)
+        } else {
+            s.drafts.insert(old_name.clone(), s.input_text.clone())
+        }
+    }
+    if new_name.is_empty() {
+        s.input_text = ""
+    } else {
+        s.input_text = s.drafts.lookup(new_name) ?? ""
+    }
+}
+
+/// Ensures selection always points to a valid visible session (or none when filtered list is empty).
+priv fn reconcile_selection(mut s: AppState) -> bool {
+    let prev_name = s.selected_name.clone()
+    let prev_pid = s.selected_pid
+    if find_selected_index(s) is .Some(idx) {
+        s.selected_name = s.sessions[idx].name.clone()
+        s.selected_pid = s.sessions[idx].pid
+        return false
+    }
+    let vis = filtered_indices(s.sessions, s.filter)
+    if vis.len() > 0 {
+        let idx = vis[0]
+        let new_name = s.sessions[idx].name.clone()
+        let new_pid = s.sessions[idx].pid
+        switch_draft(mut s, prev_name, new_name)
+        s.selected_name = new_name
+        s.selected_pid = new_pid
+        s.confirm_kill_target = ""
+        return prev_name != s.selected_name || prev_pid != s.selected_pid
+    }
+    switch_draft(mut s, prev_name, "")
+    s.selected_name = ""
+    s.selected_pid = 0
+    s.preview_lines = []
+    s.preview_error = ""
+    s.confirm_kill_target = ""
+    !prev_name.is_empty()
+}
+
+priv fn set_feedback(mut s: AppState, tone: FeedbackTone, text: str) {
+    s.feedback_tone = tone
+    s.feedback = text.clone()
+    s.feedback_at_ns = std.perf.now_ns()
+}
+
+/// Builds a rich demo state showcasing Vein's multi-agent cockpit.
 pub fn make_demo_state() -> AppState {
     AppState {
         sock_path: "~/.vein/vein.sock",
         demo: true,
-        daemon_online: true,
+        conn_state: .Online,
         daemon_pid: 48210,
         sessions: [
             SessionSummary {
@@ -150,6 +482,9 @@ pub fn make_demo_state() -> AppState {
                 state: "blocked",
                 block_reason: "approval prompt",
                 attached: 1,
+                total_bytes: 18_420,
+                uptime_ms: 245_000,
+                quiet_ms: 1_850,
                 preview: "Do you want to proceed? [y/N]",
             },
             SessionSummary {
@@ -160,7 +495,10 @@ pub fn make_demo_state() -> AppState {
                 rows: 32,
                 cols: 112,
                 state: "working",
-                preview: "Running pkg/verify exhaustive state exploration...",
+                total_bytes: 42_910,
+                uptime_ms: 192_000,
+                quiet_ms: 120,
+                preview: "Running pkg/verify state exploration...",
             },
             SessionSummary {
                 name: "blood-tests",
@@ -170,6 +508,9 @@ pub fn make_demo_state() -> AppState {
                 rows: 24,
                 cols: 96,
                 state: "idle",
+                total_bytes: 6_340,
+                uptime_ms: 88_000,
+                quiet_ms: 12_400,
                 preview: "ok listed=0 picked=11 passed=11 failed=0",
             },
             SessionSummary {
@@ -181,10 +522,15 @@ pub fn make_demo_state() -> AppState {
                 cols: 96,
                 state: "exited",
                 exit_code: 0,
+                total_bytes: 3_120,
+                uptime_ms: 31_000,
+                quiet_ms: 29_000,
                 preview: "ok: built vein.main -> ./vein (2.1 MB)",
             },
         ],
-        selected: 0,
+        selected_name: "claude-refactor",
+        selected_pid: 48219,
+        filter: 0,
         preview_lines: [
             "● Claude Code — vein (Blood 0.0.25)",
             "",
@@ -201,345 +547,1079 @@ pub fn make_demo_state() -> AppState {
             "",
             "  ❯ Do you want to proceed? [y/N]",
         ],
-        input_text: "",
-        status_note: "Formally verified · 6 session invariants proved by pkg/verify",
     }
 }
 
-priv fn refresh_live(mut s: AppState) needs { std.sys.Unix, std.sys.Net } {
+priv fn fetch_selected_preview(mut s: AppState) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    if s.demo { return }
+    if s.selected_name.is_empty() {
+        s.preview_lines = []
+        s.preview_error = ""
+        return
+    }
+    match rpc_call(s.sock_path, ClientMsg { op: "read", name: s.selected_name.clone(), lines: 28 }) {
+        .Ok(r) => {
+            if r.ok {
+                s.preview_lines = split_preview_lines(r.text, 24)
+                s.preview_error = ""
+            } else {
+                s.preview_lines = []
+                s.preview_error = if r.error.is_empty() { "failed to read session output" } else { r.error }
+            }
+        },
+        .Err(err) => {
+            s.preview_lines = []
+            s.preview_error = "preview unavailable ($err)"
+        },
+    }
+}
+
+priv fn refresh_live(mut s: AppState) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let now = std.perf.now_ns()
+    // Auto-expire two-step kill confirmation and transient success/info toasts
+    if !s.confirm_kill_target.is_empty() && now >= s.confirm_kill_until_ns {
+        s.confirm_kill_target = ""
+    }
+    if (s.feedback_tone == FeedbackTone.Ok || s.feedback_tone == FeedbackTone.Info)
+        && s.feedback_at_ns > 0
+        && now >= s.feedback_at_ns + 2_500_000_000
+    {
+        s.feedback = ""
+        s.feedback_tone = .None
+    }
+
     if s.demo {
         return
     }
     match rpc_call(s.sock_path, ClientMsg { op: "ping" }) {
         .Ok(p) => {
-            s.daemon_online = p.ok
+            s.conn_state = .Online
             s.daemon_pid = p.pid
         },
         .Err(_) => {
-            s.daemon_online = false
-            s.daemon_pid = 0
-            s.sessions = []
-            s.preview_lines = []
+            if s.conn_state == ConnState.Online || s.sessions.len() > 0 {
+                // Keep last snapshot visible as Stale instead of wiping the screen
+                s.conn_state = .Disconnected
+            } else {
+                s.conn_state = .Offline
+                s.daemon_pid = 0
+            }
             return
         },
     }
-    if rpc_call(s.sock_path, ClientMsg { op: "ls" }) is .Ok(resp) {
-        if resp.ok {
-            s.sessions = resp.sessions
-            if s.sessions.len() == 0 {
-                s.selected = 0
-                s.preview_lines = []
+    match rpc_call(s.sock_path, ClientMsg { op: "ls" }) {
+        .Ok(resp) => {
+            if resp.ok {
+                s.sessions = resp.sessions
+                let _ = reconcile_selection(mut s)
+                fetch_selected_preview(mut s)
             } else {
-                if s.selected >= s.sessions.len() {
-                    s.selected = s.sessions.len() - 1
-                }
-                let name = s.sessions[s.selected].name.clone()
-                if rpc_call(s.sock_path, ClientMsg { op: "read", name: name, lines: 26 }) is .Ok(r) {
-                    if r.ok {
-                        s.preview_lines = split_preview_lines(r.text, 22)
-                    }
-                }
+                set_feedback(mut s, .Error, "List failed · ${resp.error}")
             }
-        }
+        },
+        .Err(_) => {
+            s.conn_state = .Disconnected
+        },
     }
 }
 
-priv fn badge_for_state(state: str) -> (str, ui.kit.BadgeTone) {
-    if state == "working" {
-        ("WORKING", .Ok)
-    } else if state == "blocked" {
-        ("BLOCKED", .Warn)
-    } else if state == "idle" {
-        ("IDLE", .Link)
-    } else if state == "exited" {
-        ("EXITED", .Neutral)
-    } else {
-        ("STARTING", .Neutral)
-    }
-}
-
-priv fn count_states(sessions: Vec<SessionSummary>) -> (u64, u64, u64) {
+priv fn count_states(sessions: Vec<SessionSummary>) -> (u64, u64, u64, u64) {
     let w: u64 = 0
     let b: u64 = 0
     let id: u64 = 0
+    let ex: u64 = 0
     for i in 0..sessions.len() {
         let st = sessions[i].state
         if st == "working" || st == "starting" { w += 1 }
         else if st == "blocked" { b += 1 }
         else if st == "idle" { id += 1 }
+        else { ex += 1 }
     }
-    (w, b, id)
+    (w, b, id, ex)
+}
+
+priv fn state_accent_color(state: str) -> ui.Color {
+    if state == "working" {
+        ui.Color.srgb(52, 211, 153, 1.0)
+    } else if state == "blocked" {
+        ui.Color.srgb(251, 191, 36, 1.0)
+    } else if state == "idle" {
+        ui.Color.srgb(96, 165, 250, 1.0)
+    } else if state == "exited" {
+        ui.Color.srgb(112, 122, 142, 1.0)
+    } else {
+        ui.Color.srgb(167, 139, 250, 1.0)
+    }
+}
+
+priv fn state_pill_colors(state: str) -> (str, ui.Color, ui.Color, ui.Color) {
+    if state == "working" {
+        ("WORKING", ui.Color.srgb(16, 44, 34, 1.0), ui.Color.srgb(35, 102, 76, 0.75), ui.Color.srgb(116, 224, 178, 1.0))
+    } else if state == "blocked" {
+        ("BLOCKED", ui.Color.srgb(52, 37, 14, 1.0), ui.Color.srgb(156, 108, 28, 0.8), ui.Color.srgb(253, 210, 92, 1.0))
+    } else if state == "idle" {
+        ("IDLE", ui.Color.srgb(20, 33, 54, 1.0), ui.Color.srgb(52, 88, 142, 0.75), ui.Color.srgb(147, 197, 253, 1.0))
+    } else if state == "exited" {
+        ("EXITED", ui.Color.srgb(28, 32, 42, 1.0), ui.Color.srgb(58, 66, 82, 0.65), ui.Color.srgb(142, 152, 170, 1.0))
+    } else {
+        ("INIT", ui.Color.srgb(34, 25, 54, 1.0), ui.Color.srgb(98, 72, 154, 0.75), ui.Color.srgb(196, 181, 253, 1.0))
+    }
+}
+
+/// Classifies a terminal line for restrained syntax coloring. Only highlights prompt cues when
+/// the session is actually blocked (avoiding false highlights on ordinary REPL prompts).
+priv fn classify_term_line(line: str, is_blocked: bool, is_last_nonempty: bool) -> u8 {
+    let t = line.trim()
+    if t.is_empty() { return 0 }
+    if is_blocked
+        && (is_last_nonempty
+            || contains_ascii_ci(t, "[y/n]")
+            || contains_ascii_ci(t, "(y/n)")
+            || contains_ascii_ci(t, "do you want to proceed")
+            || contains_ascii_ci(t, "allow once"))
+        && (t.starts_with("❯") || contains_ascii_ci(t, "[y/n]") || contains_ascii_ci(t, "do you want") || contains_ascii_ci(t, "password:"))
+    {
+        return 3
+    }
+    if t.starts_with("$ ") || t.starts_with("% ") { return 1 }
+    if t.starts_with("ok:") || t.starts_with("ok ") || t.contains("PASSED") { return 2 }
+    if t.starts_with("Tool Request:") || t.starts_with("● ") { return 4 }
+    if t.starts_with("error:") || t.contains("FAIL") { return 5 }
+    0
+}
+
+priv fn draw_stat_item(mut v: ui.View<Msg>, key: str, dot_col: ui.Color, label: str, active: bool) {
+    let dot_st = v.style(ui.Style { bg: .Some(dot_col), radius: 999.0 })
+    let txt_st = v.style(ui.Style {
+        color: .Some(if active { ui.Color.srgb(218, 226, 238, 1.0) } else { ui.Color.srgb(112, 122, 142, 1.0) }),
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_TABULAR_MONO, explicit_face: true },
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, pad: ui.Insets.xy(5.0, 3.0) }) { mut v =>
+        v.rect("d", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+        v.text("l", label, txt_st)
+    }
+}
+
+priv fn draw_state_pill(mut v: ui.View<Msg>, key: str, state: str) {
+    let (lbl, bg, bd, fg) = state_pill_colors(state)
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        border: .Some(bd),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(6.5, 2.0),
+    })
+    let txt = v.style(ui.Style {
+        color: .Some(fg),
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true, letter_spacing: 0.4 },
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("t", lbl, txt)
+    }
 }
 
 /// Declarative GPU UI view for Vein Desktop Monitor.
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
-    let bg_root = ui.Color.srgb(14, 17, 23, 1.0)
-    let bg_panel = ui.Color.srgb(22, 27, 36, 1.0)
-    let bg_card = ui.Color.srgb(28, 34, 46, 1.0)
-    let bg_card_sel = ui.Color.srgb(38, 49, 70, 1.0)
-    let bg_term = ui.Color.srgb(10, 13, 18, 1.0)
-    let border_col = ui.Color.srgb(42, 52, 69, 1.0)
-    let border_sel = ui.Color.srgb(255, 92, 102, 0.9)
-    let ink_hi = ui.Color.srgb(238, 242, 248, 1.0)
-    let ink_dim = ui.Color.srgb(142, 152, 170, 1.0)
-    let ink_brand = ui.Color.srgb(255, 92, 102, 1.0)
-    let ink_term = ui.Color.srgb(208, 224, 238, 1.0)
+    // Context-safe keyboard shortcuts
+    v.key(.Up, ui.Mods {}, .SelectPrev)
+    v.key(.Down, ui.Mods {}, .SelectNext)
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .SpawnShell)
+    v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .SetFilter(0))
+    v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, .SetFilter(1))
+    v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, .SetFilter(2))
+    v.key(.Enter, ui.Mods { cmd: true }, .SendInput)
+    v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .ApproveYes)
+    v.key(.Escape, ui.Mods {}, .ClearInput)
 
+    // Disciplined color system:
+    // - Crimson: brand & destructive danger only
+    // - Amber:   needs human attention (blocked)
+    // - Emerald: working / explicit approval
+    // - Slate:   selection & structural hierarchy
+    let bg_root = ui.Color.srgb(11, 14, 20, 1.0)
+    let bg_panel = ui.Color.srgb(17, 22, 32, 1.0)
+    let bg_card = ui.Color.srgb(22, 28, 40, 1.0)
+    let bg_card_hover = ui.Color.srgb(27, 35, 50, 1.0)
+    let bg_card_sel = ui.Color.srgb(30, 39, 57, 1.0)
+    let bg_term = ui.Color.srgb(8, 11, 16, 1.0)
+    let bg_term_hdr = ui.Color.srgb(14, 19, 28, 1.0)
+    let bg_footer = ui.Color.srgb(14, 18, 26, 1.0)
+
+    let border_subtle = ui.Color.srgb(32, 41, 57, 1.0)
+    let border_sel = ui.Color.srgb(82, 101, 129, 1.0)
+
+    let ink_hi = ui.Color.srgb(240, 244, 250, 1.0)
+    let ink_mid = ui.Color.srgb(176, 187, 206, 1.0)
+    let ink_dim = ui.Color.srgb(118, 130, 152, 1.0)
+    let ink_crimson = ui.Color.srgb(236, 72, 88, 1.0)
+
+    // Surfaces
     let root_st = v.style(ui.Style { bg: .Some(bg_root), pad: ui.Insets.all(14.0) })
     let topbar_st = v.style(ui.Style {
         bg: .Some(bg_panel),
-        border: .Some(border_col),
+        border: .Some(border_subtle),
         border_w: 1.0,
         radius: 10.0,
-        pad: ui.Insets.xy(14.0, 10.0),
+        pad: ui.Insets.xy(14.0, 8.0),
     })
     let sidebar_st = v.style(ui.Style {
         bg: .Some(bg_panel),
-        border: .Some(border_col),
+        border: .Some(border_subtle),
         border_w: 1.0,
         radius: 10.0,
         pad: ui.Insets.all(10.0),
     })
     let detail_st = v.style(ui.Style {
         bg: .Some(bg_panel),
-        border: .Some(border_col),
+        border: .Some(border_subtle),
         border_w: 1.0,
         radius: 10.0,
         pad: ui.Insets.all(14.0),
     })
-    let term_st = v.style(ui.Style {
+    let term_frame_st = v.style(ui.Style {
         bg: .Some(bg_term),
-        border: .Some(border_col),
+        border: .Some(border_subtle),
+        border_w: 1.0,
+        radius: 9.0,
+        clip_children: true,
+    })
+    let term_hdr_st = v.style(ui.Style {
+        bg: .Some(bg_term_hdr),
+        pad: ui.Insets.xy(14.0, 8.0),
+    })
+    let term_sep_st = v.style(ui.Style { bg: .Some(border_subtle) })
+    let term_body_st = v.style(ui.Style { pad: ui.Insets.xy(14.0, 10.0) })
+    let footer_st = v.style(ui.Style {
+        bg: .Some(bg_footer),
+        border: .Some(border_subtle),
         border_w: 1.0,
         radius: 8.0,
-        pad: ui.Insets.all(12.0),
+        pad: ui.Insets.xy(12.0, 6.0),
     })
-    let brand_txt = v.style(ui.Style { color: .Some(ink_brand), font: ui.Font { size_pt: 17.0 } })
-    let title_txt = v.style(ui.Style { color: .Some(ink_hi), font: ui.Font { size_pt: 15.0 } })
-    let body_txt = v.style(ui.Style { color: .Some(ink_hi), font: ui.Font { size_pt: 13.0 } })
-    let dim_txt = v.style(ui.Style { color: .Some(ink_dim), font: ui.Font { size_pt: 12.0 } })
-    let mono_txt = v.style(ui.Style {
-        color: .Some(ink_term),
-        font: ui.Font { size_pt: 12.0, line_height: 17.5, face: 1u8, explicit_face: true },
+
+    // Typography
+    let brand_txt = v.style(ui.Style {
+        color: .Some(ink_hi),
+        font: ui.Font { size_pt: 15.0, face: ui.FACE_BOLD, explicit_face: true, letter_spacing: 1.2 },
     })
-    let field_st = v.style(ui.Style {
-        bg: .Some(bg_term),
-        border: .Some(border_col),
+    let ver_txt = v.style(ui.Style {
+        color: .Some(ink_dim),
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_TABULAR_MONO, explicit_face: true },
+    })
+    let section_txt = v.style(ui.Style {
+        color: .Some(ink_dim),
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD, explicit_face: true, letter_spacing: 0.6 },
+    })
+    let title_txt = v.style(ui.Style {
+        color: .Some(ink_hi),
+        font: ui.Font { size_pt: 15.5, face: ui.FACE_BOLD, explicit_face: true },
+    })
+    let card_name_txt = v.style(ui.Style {
+        color: .Some(ink_hi),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
+    })
+    let meta_mono_txt = v.style(ui.Style {
+        color: .Some(ink_dim),
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_TABULAR_MONO, explicit_face: true },
+    })
+    let preview_mono_txt = v.style(ui.Style {
+        color: .Some(ink_mid),
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MONO, explicit_face: true },
+    })
+    let dim_txt = v.style(ui.Style {
+        color: .Some(ink_dim),
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR, explicit_face: true },
+    })
+
+    // Terminal output styles (true monospace, 12.5pt, restrained saturation)
+    let t_norm_txt = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(214, 224, 238, 1.0)),
+        font: ui.Font { size_pt: 12.5, line_height: 18.0, face: ui.FACE_MONO, explicit_face: true },
+    })
+    let t_cmd_txt = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(125, 206, 245, 1.0)),
+        font: ui.Font { size_pt: 12.5, line_height: 18.0, face: ui.FACE_MONO, explicit_face: true },
+    })
+    let t_ok_txt = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(134, 201, 170, 1.0)),
+        font: ui.Font { size_pt: 12.5, line_height: 18.0, face: ui.FACE_MONO, explicit_face: true },
+    })
+    let t_prompt_txt = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(253, 214, 102, 1.0)),
+        font: ui.Font { size_pt: 12.5, line_height: 18.0, face: ui.FACE_MONO, explicit_face: true },
+    })
+    let t_accent_txt = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(190, 178, 245, 1.0)),
+        font: ui.Font { size_pt: 12.5, line_height: 18.0, face: ui.FACE_MONO, explicit_face: true },
+    })
+    let t_err_txt = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(248, 152, 156, 1.0)),
+        font: ui.Font { size_pt: 12.5, line_height: 18.0, face: ui.FACE_MONO, explicit_face: true },
+    })
+    let t_prompt_row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(48, 36, 14, 0.55)),
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0, 1.5),
+    })
+
+    // Buttons & chips
+    let btn_subtle_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(25, 32, 46, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(34, 43, 61, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(41, 51, 71, 1.0)),
+        border: .Some(ui.Color.srgb(48, 60, 82, 1.0)),
         border_w: 1.0,
         radius: 6.0,
         color: .Some(ink_hi),
-        pad: ui.Insets.xy(10.0, 6.0),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true },
+        pad: ui.Insets.xy(10.0, 5.5),
     })
+    let btn_ghost_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.srgb(34, 43, 61, 0.8)),
+        pressed_bg: .Some(ui.Color.srgb(42, 52, 72, 1.0)),
+        border: .Some(ui.Color.srgb(72, 84, 106, 0.7)),
+        border_w: 1.0,
+        radius: 6.0,
+        color: .Some(ink_mid),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true },
+        pad: ui.Insets.xy(10.0, 5.5),
+    })
+    let btn_approve_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(22, 134, 80, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(28, 158, 95, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(18, 110, 66, 1.0)),
+        border: .Some(ui.Color.srgb(52, 198, 128, 0.65)),
+        border_w: 1.0,
+        radius: 6.0,
+        color: .Some(ui.Color.srgb(245, 255, 250, 1.0)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
+        pad: ui.Insets.xy(12.0, 5.5),
+    })
+    let btn_danger_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(44, 22, 28, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(68, 28, 36, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(88, 32, 42, 1.0)),
+        border: .Some(ui.Color.srgb(122, 46, 58, 0.75)),
+        border_w: 1.0,
+        radius: 6.0,
+        color: .Some(ui.Color.srgb(248, 148, 158, 1.0)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true },
+        pad: ui.Insets.xy(10.0, 5.5),
+    })
+    let btn_danger_confirm_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(198, 42, 58, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(220, 54, 70, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(168, 34, 48, 1.0)),
+        border: .Some(ui.Color.srgb(255, 120, 132, 0.7)),
+        border_w: 1.0,
+        radius: 6.0,
+        color: .Some(ui.Color.srgb(255, 255, 255, 1.0)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
+        pad: ui.Insets.xy(11.0, 5.5),
+    })
+    let has_draft = !s.input_text.trim().is_empty()
+    let btn_send_st = if has_draft {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(220, 58, 75, 1.0)),
+            hover_bg: .Some(ui.Color.srgb(238, 74, 90, 1.0)),
+            pressed_bg: .Some(ui.Color.srgb(190, 46, 60, 1.0)),
+            border: .Some(ui.Color.srgb(255, 118, 130, 0.45)),
+            border_w: 1.0,
+            radius: 7.0,
+            color: .Some(ui.Color.srgb(255, 255, 255, 1.0)),
+            font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
+            pad: ui.Insets.xy(14.0, 8.0),
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(32, 40, 56, 1.0)),
+            hover_bg: .Some(ui.Color.srgb(38, 48, 66, 1.0)),
+            border: .Some(ui.Color.srgb(46, 56, 76, 1.0)),
+            border_w: 1.0,
+            radius: 7.0,
+            color: .Some(ui.Color.srgb(117, 129, 152, 1.0)),
+            font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true },
+            pad: ui.Insets.xy(14.0, 8.0),
+        })
+    }
+    let chip_key_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(20, 26, 37, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(31, 40, 57, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(40, 51, 72, 1.0)),
+        border: .Some(ui.Color.srgb(42, 52, 72, 1.0)),
+        border_w: 1.0,
+        radius: 5.0,
+        color: .Some(ink_mid),
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MONO, explicit_face: true },
+        pad: ui.Insets.xy(8.0, 3.0),
+    })
+
+    // Sidebar cards: borderless unselected, cool slate-blue 1pt selected (no red conflict)
     let card_norm = v.style(ui.Style {
         bg: .Some(bg_card),
-        hover_bg: .Some(ui.Color.srgb(35, 43, 58, 1.0)),
-        border: .Some(border_col),
-        border_w: 1.0,
+        hover_bg: .Some(bg_card_hover),
         radius: 8.0,
-        pad: ui.Insets.all(10.0),
+        pad: ui.Insets.xy(10.0, 8.0),
     })
     let card_sel = v.style(ui.Style {
         bg: .Some(bg_card_sel),
         border: .Some(border_sel),
-        border_w: 1.5,
+        border_w: 1.0,
         radius: 8.0,
-        pad: ui.Insets.all(10.0),
+        pad: ui.Insets.xy(10.0, 8.0),
     })
+    let field_st = v.style(ui.Style {
+        bg: .Some(bg_term),
+        border: .Some(ui.Color.srgb(42, 53, 74, 1.0)),
+        border_w: 1.0,
+        radius: 7.0,
+        color: .Some(if has_draft { ink_hi } else { ui.Color.srgb(117, 129, 152, 1.0) }),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MONO, explicit_face: true },
+        pad: ui.Insets.xy(11.0, 7.0),
+    })
+    let brand_dot_st = v.style(ui.Style { bg: .Some(ink_crimson), radius: 999.0 })
+    let conn_dot_col = match s.conn_state {
+        .Online => ui.Color.srgb(52, 211, 153, 1.0),
+        .Disconnected => ui.Color.srgb(251, 191, 36, 1.0),
+        .Offline => ui.Color.srgb(239, 68, 68, 1.0),
+    }
+    let conn_dot_st = v.style(ui.Style { bg: .Some(conn_dot_col), radius: 999.0 })
 
-    let (cw, cb, ci) = count_states(s.sessions)
+    let (cw, cb, ci, ce) = count_states(s.sessions)
+    let visible = filtered_indices(s.sessions, s.filter)
+    let sel_opt = find_selected_index(s)
+    let writes_allowed = s.conn_state == ConnState.Online || s.demo
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
-        // Top header bar
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }) { mut v =>
+        // 1. Top Command Bar (borderless telemetry + clickable blocked pill + clean actions)
         v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween, style: topbar_st }) { mut v =>
-            v.row("brand-grp", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.row("brand-grp", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                v.rect("brand-dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: brand_dot_st })
                 v.text("brand", "VEIN", brand_txt)
-                ui.kit.badge(mut v, "ver", "v${VEIN_UI_VERSION}", .Neutral, .Dark)
-                let daemon_lbl = if s.daemon_online { "daemon pid ${s.daemon_pid}" } else { "daemon offline" }
-                v.text("daemon-lbl", daemon_lbl, dim_txt)
+                v.text("ver", "v${VEIN_UI_VERSION}", ver_txt)
+                v.rect("conn-dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: conn_dot_st })
+                let conn_lbl = match s.conn_state {
+                    .Online => "Connected · #${s.daemon_pid}",
+                    .Disconnected => "Reconnecting… (stale)",
+                    .Offline => "Daemon offline",
+                }
+                v.text("conn-lbl", conn_lbl, meta_mono_txt)
             }
-            v.row("stats-grp", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.badge(mut v, "cnt-w", "work $cw", .Ok, .Dark)
-                ui.kit.badge(mut v, "cnt-b", "blocked $cb", if cb > 0 { .Warn } else { .Neutral }, .Dark)
-                ui.kit.badge(mut v, "cnt-i", "idle $ci", .Link, .Dark)
-                ui.kit.button(mut v, "btn-new", "+ New Shell", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .SpawnShell)
-                ui.kit.button(mut v, "btn-ref", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .Refresh)
+            v.row("stats-grp", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                draw_stat_item(mut v, "st-w", ui.Color.srgb(52, 211, 153, 1.0), "$cw working", cw > 0)
+                if cb > 0 {
+                    let blk_btn_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(52, 38, 14, 0.9)),
+                        hover_bg: .Some(ui.Color.srgb(70, 50, 18, 1.0)),
+                        border: .Some(ui.Color.srgb(165, 115, 28, 0.7)),
+                        border_w: 1.0,
+                        radius: 999.0,
+                        color: .Some(ui.Color.srgb(253, 214, 102, 1.0)),
+                        font: ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD, explicit_face: true },
+                        pad: ui.Insets.xy(10.0, 4.0),
+                    })
+                    v.button_styled("st-b-btn", "▲ $cb blocked", blk_btn_st, .JumpBlocked)
+                } else {
+                    draw_stat_item(mut v, "st-b", ui.Color.srgb(251, 191, 36, 0.45), "0 blocked", false)
+                }
+                draw_stat_item(mut v, "st-i", ui.Color.srgb(96, 165, 250, 1.0), "$ci idle", ci > 0)
+                draw_stat_item(mut v, "st-e", ui.Color.srgb(112, 122, 142, 1.0), "$ce exited", ce > 0)
+                if writes_allowed {
+                    v.button_styled("btn-new", "+ New Shell", btn_subtle_st, .SpawnShell)
+                }
+                v.button_styled("btn-ref", "↻", btn_subtle_st, .Refresh)
             }
         }
 
-        // Main two-column split
-        v.row("split", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-            // Left column: sessions list
-            v.col("sidebar", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fill, gap: 8.0, style: sidebar_st }) { mut v =>
-                v.text("sb-hdr", "SESSIONS (${s.sessions.len()})", dim_txt)
-                v.scroll("sb-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-                    if s.sessions.len() == 0 {
+        // 2. Main Split Workspace
+        v.row("split", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            // Left Sidebar: Filter + Fixed-height 72pt Session Cards
+            v.col("sidebar", ui.Box { w: .Fixed { pt: 292.0 }, h: .Fill, gap: 8.0, style: sidebar_st }) { mut v =>
+                v.row("sb-hdr-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("sb-hdr", "SESSIONS", section_txt)
+                    v.text("sb-cnt", "${visible.len()} / ${s.sessions.len()}", meta_mono_txt)
+                }
+                ui.kit.segments(mut v, "sb-filter", ["All", "Blocked", "Active"], s.filter, 270.0, .Dark, { idx => .SetFilter(idx) })
+
+                v.scroll("sb-scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                    if s.conn_state == ConnState.Offline {
+                        ui.kit.empty_state(
+                            mut v,
+                            "offline-s",
+                            "!",
+                            "Daemon is not running",
+                            "Start it in a terminal with `vein daemon start`, then retry.",
+                            "Retry",
+                            .Dark,
+                            .Some(.Refresh),
+                        )
+                    } else if visible.len() == 0 {
                         ui.kit.empty_state(
                             mut v,
                             "empty-s",
                             "○",
-                            "No active sessions",
-                            "Start a coding agent with `vein run --bg` or click New Shell.",
-                            "New Shell",
+                            if s.sessions.len() == 0 { "No sessions yet" } else { "No matching sessions" },
+                            if s.sessions.len() == 0 {
+                                "Run `vein run --bg -- claude` or click + New Shell."
+                            } else {
+                                "Switch filter back to All to inspect every session."
+                            },
+                            if s.sessions.len() == 0 { "+ New Shell" } else { "Show All" },
                             .Dark,
-                            .Some(.SpawnShell),
+                            .Some(if s.sessions.len() == 0 { .SpawnShell } else { .SetFilter(0) }),
                         )
                     } else {
-                        for i in 0..s.sessions.len() {
-                            let sess = s.sessions[i]
-                            let is_sel = i == s.selected
-                            let (blbl, btone) = badge_for_state(sess.state)
-                            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: if is_sel { card_sel } else { card_norm } }) { mut v =>
-                                v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                                    v.text("nm", sess.name, body_txt)
-                                    ui.kit.badge(mut v, "st", blbl, btone, .Dark)
-                                }
-                                let sub = "pid ${sess.pid} · ${sess.program}"
-                                v.text("sub", sub, dim_txt)
-                                if !sess.preview.is_empty() {
-                                    v.text("prev", sess.preview, dim_txt)
+                        for vi in 0..visible.len() {
+                            let idx = visible[vi]
+                            let sess = s.sessions[idx]
+                            let is_sel = match sel_opt {
+                                .Some(si) => si == idx,
+                                .None => false,
+                            }
+                            let accent = state_accent_color(sess.state)
+                            let rail_st = v.style(ui.Style {
+                                bg: .Some(accent),
+                                radius: 999.0,
+                                opacity: if is_sel { 1.0 } else { 0.45 },
+                            })
+                            // Fixed 72pt height prevents 500ms polling layout jump
+                            v.row_ix(idx, ui.Box { w: .Fill, h: .Fixed { pt: 72.0 }, gap: 9.0, align: .Center, style: if is_sel { card_sel } else { card_norm } }) { mut v =>
+                                v.rect("rail", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 48.0 }, style: rail_st })
+                                v.col("card-body", ui.Box { w: .Fill, h: .Hug, gap: 3.5 }) { mut v =>
+                                    v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        v.text("nm", truncate_display(sess.name, 16), card_name_txt)
+                                        draw_state_pill(mut v, "st", sess.state)
+                                    }
+                                    let att_str = if sess.attached > 0 { " · ${sess.attached} att" } else if sess.state == "exited" { " · exit ${sess.exit_code}" } else { "" }
+                                    v.text("sub", truncate_display("${sess.program} · #${sess.pid}$att_str", 30), meta_mono_txt)
+                                    let prev_line = if sess.preview.is_empty() { " " } else { truncate_display(sess.preview, 29) }
+                                    v.text("prev", prev_line, preview_mono_txt)
                                 }
                             }
-                            v.on_click(.Select(i))
+                            v.on_click(.Select(idx))
                         }
                     }
                 }
             }
 
-            // Right column: live detail & preview
+            // Right Detail Panel: Header + Contextual Banner + Clean VT Viewport + Quick Keys + Reply
             v.col("detail", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: detail_st }) { mut v =>
-                if s.sessions.len() > 0 && s.selected < s.sessions.len() {
-                    let cur = s.sessions[s.selected]
-                    let (blbl, btone) = badge_for_state(cur.state)
+                if s.conn_state == ConnState.Offline {
+                    ui.kit.empty_state(
+                        mut v,
+                        "offline-detail",
+                        "○",
+                        "Waiting for local Vein daemon",
+                        "Run `vein daemon start` or `vein run --bg -- <cmd>`, then click Retry.",
+                        "Retry Connection",
+                        .Dark,
+                        .Some(.Refresh),
+                    )
+                } else if sel_opt is .Some(sel_idx) {
+                    let cur = s.sessions[sel_idx]
+                    let is_exited = cur.state == "exited"
+                    let prompt_action = resolve_prompt_action(cur.state, cur.block_reason, cur.preview)
+                    let confirming_kill = s.confirm_kill_target == cur.name && !cur.name.is_empty()
+
+                    // Header: session title + secondary/danger controls (approval lives in banner!)
                     v.row("d-hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.row("d-title-grp", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                            v.text("d-name", cur.name, title_txt)
-                            ui.kit.badge(mut v, "d-badge", blbl, btone, .Dark)
-                            v.text("d-meta", "${cur.cwd} · ${cur.cols}x${cur.rows} · pid ${cur.pid}", dim_txt)
+                        v.col("d-title-col", ui.Box { w: .Hug, h: .Hug, gap: 3.5 }) { mut v =>
+                            v.row("d-title-grp", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.text("d-name", cur.name, title_txt)
+                                draw_state_pill(mut v, "d-badge", cur.state)
+                            }
+                            let att_info = if cur.attached > 0 { " · ${cur.attached} attached" } else { "" }
+                            v.text("d-meta", "${cur.cwd} · ${cur.cols}×${cur.rows} · pid ${cur.pid} · ${format_uptime(cur.uptime_ms)}$att_info", meta_mono_txt)
                         }
                         v.row("d-acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                            if cur.state == "blocked" {
-                                ui.kit.button(mut v, "btn-yes", "Approve (y)", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .ApproveYes)
+                            if writes_allowed && !is_exited {
+                                v.button_styled("btn-int", "Ctrl+C", btn_subtle_st, .SendCtrlC)
                             }
-                            ui.kit.button(mut v, "btn-int", "Ctrl+C", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .SendCtrlC)
-                            ui.kit.button(mut v, "btn-kill", "Kill", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, .KillSelected)
-                        }
-                    }
-
-                    if !cur.block_reason.is_empty() {
-                        ui.kit.callout(
-                            mut v,
-                            "blocked-banner",
-                            .Warn,
-                            "Agent Needs Input",
-                            "Detected ${cur.block_reason}. Review output below and reply or approve.",
-                            .Dark,
-                        )
-                    }
-
-                    // Live VT terminal output surface
-                    v.scroll("term-scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: term_st }) { mut v =>
-                        if s.preview_lines.len() == 0 {
-                            v.text("t-empty", "(waiting for terminal output...)", dim_txt)
-                        } else {
-                            for li in 0..s.preview_lines.len() {
-                                let txt = if s.preview_lines[li].is_empty() { " " } else { s.preview_lines[li] }
-                                v.text("l-$li", txt, mono_txt)
+                            if writes_allowed {
+                                let kill_lbl = if confirming_kill { "Confirm Kill" } else if is_exited { "Remove" } else { "Kill" }
+                                let kill_st = if confirming_kill { btn_danger_confirm_st } else { btn_danger_st }
+                                v.button_styled("btn-kill", kill_lbl, kill_st, .KillSelected)
                             }
                         }
                     }
 
-                    // Quick reply input row
-                    v.row("send-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        v.field("reply-input", "Send command or reply to ${cur.name}...", s.input_text, ui.FieldSpec { style: field_st }, { move txt => .InputChanged(move txt) })
-                        ui.kit.button(mut v, "btn-send", "Send", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .SendInput)
+                    // Stale connection warning when daemon drops mid-session
+                    if s.conn_state == ConnState.Disconnected {
+                        let stale_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.srgb(44, 30, 18, 0.9)),
+                            radius: 7.0,
+                            pad: ui.Insets.xy(12.0, 7.0),
+                        })
+                        v.row("stale-bar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: stale_st }) { mut v =>
+                            v.text("stale-t", "Connection lost · showing last snapshot (writes paused)", t_prompt_txt)
+                            v.button_styled("btn-retry", "Retry", btn_subtle_st, .Refresh)
+                        }
+                    }
+
+                    // Contextual Approval / Password Action Bar (52pt, 3pt left bar, NO outer yellow border)
+                    if cur.state == "blocked" {
+                        let banner_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.srgb(34, 27, 15, 1.0)),
+                            radius: 8.0,
+                            pad: ui.Insets.xy(12.0, 9.0),
+                        })
+                        let bar_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(251, 191, 36, 1.0)), radius: 999.0 })
+                        let b_title = v.style(ui.Style {
+                            color: .Some(ui.Color.srgb(250, 224, 156, 1.0)),
+                            font: ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD, explicit_face: true },
+                        })
+                        let b_cmd = v.style(ui.Style {
+                            color: .Some(ui.Color.srgb(206, 188, 152, 1.0)),
+                            font: ui.Font { size_pt: 11.5, face: ui.FACE_MONO, explicit_face: true },
+                        })
+                        let (ctx_title, ctx_sub) = match prompt_action {
+                            .Password => ("Password required", "Use `vein attach ${cur.name}` to enter it securely."),
+                            .Continue => ("Paused at prompt", "Press Continue (Enter) to resume execution."),
+                            _ => extract_prompt_context(cur, s.preview_lines),
+                        }
+                        v.row("blocked-banner", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: banner_st }) { mut v =>
+                            v.row("b-left", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                v.rect("b-bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 30.0 }, style: bar_st })
+                                v.col("b-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.text("b-t", truncate_display(ctx_title, 58), b_title)
+                                    v.text("b-d", truncate_display(ctx_sub, 62), b_cmd)
+                                }
+                            }
+                            if writes_allowed {
+                                v.row("b-acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    match prompt_action {
+                                        .YesNo => {
+                                            v.button_styled("btn-no", "Deny", btn_ghost_st, .DenyNo)
+                                            v.button_styled("btn-yes", "✓ Approve", btn_approve_st, .ApproveYes)
+                                        },
+                                        .Continue => {
+                                            v.button_styled("btn-cont", "Continue ↵", btn_approve_st, .SendContinue)
+                                        },
+                                        _ => (),
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Clean Terminal Output Viewport (no fake traffic dots, no fake 01-24 line numbers)
+                    v.col("term-frame", ui.Box { w: .Fill, h: .Fill, style: term_frame_st }) { mut v =>
+                        v.row("term-hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: term_hdr_st }) { mut v =>
+                            v.text("t-cap", "Terminal output", section_txt)
+                            let live_dot_col = if s.conn_state == ConnState.Disconnected {
+                                ui.Color.srgb(251, 191, 36, 1.0)
+                            } else if is_exited {
+                                ui.Color.srgb(112, 122, 142, 1.0)
+                            } else {
+                                ui.Color.srgb(52, 211, 153, 1.0)
+                            }
+                            let live_dot_st = v.style(ui.Style { bg: .Some(live_dot_col), radius: 999.0 })
+                            let live_tag = if s.conn_state == ConnState.Disconnected {
+                                "Stale"
+                            } else if is_exited {
+                                "Exited (${cur.exit_code})"
+                            } else {
+                                "Live"
+                            }
+                            v.row("t-stat-grp", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                v.rect("t-dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: live_dot_st })
+                                v.text("t-stat", "$live_tag · ${s.preview_lines.len()} lines · ${format_bytes(cur.total_bytes)}", meta_mono_txt)
+                            }
+                        }
+                        v.rect("term-sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: term_sep_st })
+
+                        v.scroll("term-scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: term_body_st }) { mut v =>
+                            if !s.preview_error.is_empty() {
+                                v.text("t-err", s.preview_error, t_err_txt)
+                            } else if s.preview_lines.len() == 0 {
+                                v.text("t-empty", "(waiting for terminal output...)", meta_mono_txt)
+                            } else {
+                                let last_nonempty: u64 = s.preview_lines.len()
+                                let scan = s.preview_lines.len()
+                                while scan > 0 {
+                                    scan -= 1
+                                    if !s.preview_lines[scan].trim().is_empty() {
+                                        last_nonempty = scan
+                                        break
+                                    }
+                                }
+                                let cur_blocked = cur.state == "blocked"
+                                for li in 0..s.preview_lines.len() {
+                                    let raw_line = s.preview_lines[li]
+                                    let txt = if raw_line.is_empty() { " " } else { raw_line }
+                                    let kind = classify_term_line(raw_line, cur_blocked, li == last_nonempty)
+                                    let line_st = if kind == 1 {
+                                        t_cmd_txt
+                                    } else if kind == 2 {
+                                        t_ok_txt
+                                    } else if kind == 3 {
+                                        t_prompt_txt
+                                    } else if kind == 4 {
+                                        t_accent_txt
+                                    } else if kind == 5 {
+                                        t_err_txt
+                                    } else {
+                                        t_norm_txt
+                                    }
+                                    if kind == 3 {
+                                        v.row_ix(li, ui.Box { w: .Fill, h: .Hug, style: t_prompt_row_st }) { mut v =>
+                                            v.text("tx", txt, line_st)
+                                        }
+                                    } else {
+                                        v.row_ix(li, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                            v.text("tx", txt, line_st)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottom interaction area: hidden for exited sessions and password prompts
+                    if is_exited {
+                        v.row("ro-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("ro-txt", "Read-only · session exited with code ${cur.exit_code}", dim_txt)
+                        }
+                    } else if prompt_action == PromptAction.Password {
+                        v.row("pw-row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("pw-txt", "Plaintext reply hidden for password prompt — run `vein attach ${cur.name}` in a terminal.", meta_mono_txt)
+                        }
+                    } else if writes_allowed {
+                        v.row("keys-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("k-lbl", "Keys", dim_txt)
+                            v.button_styled("k-enter", "Enter", chip_key_st, .SendKey("enter"))
+                            v.button_styled("k-esc", "Esc", chip_key_st, .SendKey("esc"))
+                            v.button_styled("k-up", "↑", chip_key_st, .SendKey("up"))
+                            v.button_styled("k-dn", "↓", chip_key_st, .SendKey("down"))
+                            v.button_styled("k-tab", "Tab", chip_key_st, .SendKey("tab"))
+                        }
+                        v.row("send-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.field("reply-input", "Reply to ${cur.name}…", s.input_text, ui.FieldSpec { style: field_st, h: .Fixed { pt: 36.0 } }, { move txt => .InputChanged(move txt) })
+                            v.button_styled("btn-send", "Send ⌘↵", btn_send_st, .SendInput)
+                        }
                     }
                 } else {
-                    v.text("no-sel", "Select a session on the left to inspect its live VT screen.", dim_txt)
+                    ui.kit.empty_state(
+                        mut v,
+                        "no-sel",
+                        "○",
+                        "No session selected",
+                        "Select a session on the left, or press ⌘N to start a new shell.",
+                        "+ New Shell",
+                        .Dark,
+                        if writes_allowed { .Some(.SpawnShell) } else { .None },
+                    )
                 }
+            }
+        }
 
-                if !s.status_note.is_empty() {
-                    v.text("foot-note", s.status_note, dim_txt)
+        // 3. Minimal Status & Shortcut Footer (no marketing blurb, no long raw socket path)
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: footer_st }) { mut v =>
+            v.row("f-left", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                if !s.feedback.is_empty() {
+                    let fb_st = match s.feedback_tone {
+                        .Ok => t_ok_txt,
+                        .Error => t_err_txt,
+                        .Info => t_prompt_txt,
+                        .None => dim_txt,
+                    }
+                    v.text("f-fb", s.feedback, fb_st)
+                } else {
+                    v.rect("f-dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: conn_dot_st })
+                    let f_txt = match s.conn_state {
+                        .Online => "Connected · 500ms",
+                        .Disconnected => "Connection lost · retrying",
+                        .Offline => "Offline · run `vein daemon start`",
+                    }
+                    v.text("f-conn", f_txt, meta_mono_txt)
                 }
+            }
+            v.row("f-right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.kbd(mut v, "kbd-nav", "↑/↓", .Dark)
+                v.text("f-nav", "Select", dim_txt)
+                ui.kit.kbd(mut v, "kbd-ref", "⌘R", .Dark)
+                v.text("f-ref", "Refresh", dim_txt)
+                ui.kit.kbd(mut v, "kbd-new", "⌘N", .Dark)
+                v.text("f-new", "New", dim_txt)
+                ui.kit.kbd(mut v, "kbd-send", "⌘↵", .Dark)
+                v.text("f-send", "Send", dim_txt)
             }
         }
     }
 }
 
-priv fn on_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Unix, std.sys.Net } {
+priv fn key_to_b64(key: str) -> str {
+    if key == "enter" {
+        std.enc.base64_str(['\r'], .Standard)
+    } else if key == "esc" {
+        std.enc.base64_str([0x1bu8], .Standard)
+    } else if key == "up" {
+        std.enc.base64_str(std.bytes.of_str("\x1b[A"), .Standard)
+    } else if key == "down" {
+        std.enc.base64_str(std.bytes.of_str("\x1b[B"), .Standard)
+    } else if key == "tab" {
+        std.enc.base64_str(['\t'], .Standard)
+    } else {
+        std.enc.base64_str(std.bytes.of_str(key), .Standard)
+    }
+}
+
+priv fn select_index(mut s: AppState, idx: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    if idx >= s.sessions.len() { return }
+    let old_name = s.selected_name.clone()
+    let new_name = s.sessions[idx].name.clone()
+    switch_draft(mut s, old_name, new_name)
+    s.selected_name = new_name
+    s.selected_pid = s.sessions[idx].pid
+    s.confirm_kill_target = ""
+    fetch_selected_preview(mut s)
+}
+
+priv fn send_checked(
+    mut s: AppState,
+    target: str,
+    req: ClientMsg,
+    ok_label: str,
+    clear_draft_on_ok: bool,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    if s.demo {
+        if clear_draft_on_ok { s.input_text = "" }
+        set_feedback(mut s, .Ok, "$ok_label (demo)")
+        return
+    }
+    match rpc_call(s.sock_path, req) {
+        .Ok(resp) => {
+            if resp.ok {
+                if clear_draft_on_ok {
+                    s.input_text = ""
+                    let _ = s.drafts.remove(target)
+                }
+                set_feedback(mut s, .Ok, ok_label)
+                refresh_live(mut s)
+            } else {
+                let err = if resp.error.is_empty() { "unknown error" } else { resp.error }
+                set_feedback(mut s, .Error, "Send failed · $err")
+            }
+        },
+        .Err(_) => {
+            s.conn_state = .Disconnected
+            set_feedback(mut s, .Error, "Connection lost · delivery unknown")
+        },
+    }
+}
+
+priv fn on_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
     match move msg {
         .Tick => {
             refresh_live(mut s)
-            cmds.after(std.time.millis(500), .Tick)
         },
         .Refresh => {
             refresh_live(mut s)
-            s.status_note = "Refreshed from daemon"
+            if s.conn_state == ConnState.Online {
+                set_feedback(mut s, .Ok, "Synced with daemon")
+            }
         },
         .Select(ix) => {
-            if ix < s.sessions.len() {
-                s.selected = ix
-                refresh_live(mut s)
+            select_index(mut s, ix)
+        },
+        .SelectPrev => {
+            let vis = filtered_indices(s.sessions, s.filter)
+            if find_selected_index(s) is .Some(cur_idx) {
+                for vi in 0..vis.len() {
+                    if vis[vi] == cur_idx && vi > 0 {
+                        select_index(mut s, vis[vi - 1])
+                        break
+                    }
+                }
             }
+        },
+        .SelectNext => {
+            let vis = filtered_indices(s.sessions, s.filter)
+            if find_selected_index(s) is .Some(cur_idx) {
+                for vi in 0..vis.len() {
+                    if vis[vi] == cur_idx && vi + 1 < vis.len() {
+                        select_index(mut s, vis[vi + 1])
+                        break
+                    }
+                }
+            }
+        },
+        .SetFilter(f) => {
+            s.filter = f
+            let changed = reconcile_selection(mut s)
+            if changed {
+                fetch_selected_preview(mut s)
+            }
+        },
+        .JumpBlocked => {
+            s.filter = 1
+            let _ = reconcile_selection(mut s)
+            fetch_selected_preview(mut s)
         },
         .InputChanged(txt) => {
             s.input_text = txt
         },
-        .SendInput => {
-            if !s.input_text.is_empty() && s.selected < s.sessions.len() {
-                let target = s.sessions[s.selected].name.clone()
-                let payload = s.input_text.clone()
+        .ClearInput => {
+            s.confirm_kill_target = ""
+            if !s.input_text.is_empty() {
                 s.input_text = ""
-                if !s.demo {
-                    let _ = rpc_call(s.sock_path, ClientMsg { op: "send", name: target.clone(), text: payload, enter: true })
-                    refresh_live(mut s)
-                }
-                s.status_note = "Sent input to $target"
             }
+        },
+        .SendInput => {
+            if s.input_text.trim().is_empty() { return }
+            let .Some(sel_idx) = find_selected_index(s) else { return }
+            let cur = s.sessions[sel_idx]
+            if cur.state == "exited" || cur.block_reason == "password prompt" { return }
+            let target = cur.name.clone()
+            let payload = s.input_text.clone()
+            send_checked(
+                mut s,
+                target,
+                ClientMsg { op: "send", name: target.clone(), text: payload, enter: true },
+                "Sent to $target · waiting for response",
+                true,
+            )
         },
         .ApproveYes => {
-            if s.selected < s.sessions.len() {
-                let target = s.sessions[s.selected].name.clone()
-                if !s.demo {
-                    let _ = rpc_call(s.sock_path, ClientMsg { op: "send", name: target.clone(), text: "y", enter: true })
-                    refresh_live(mut s)
-                }
-                s.status_note = "Sent 'y' approval to $target"
-            }
+            let now = std.perf.now_ns()
+            if now < s.approval_cooldown_until_ns { return }
+            let .Some(sel_idx) = find_selected_index(s) else { return }
+            let cur = s.sessions[sel_idx]
+            if resolve_prompt_action(cur.state, cur.block_reason, cur.preview) != PromptAction.YesNo { return }
+            s.approval_cooldown_until_ns = now + 800_000_000
+            let target = cur.name.clone()
+            send_checked(
+                mut s,
+                target,
+                ClientMsg { op: "send", name: target.clone(), text: "y", enter: true },
+                "Sent \"y\" to $target · waiting for response",
+                false,
+            )
+        },
+        .DenyNo => {
+            let now = std.perf.now_ns()
+            if now < s.approval_cooldown_until_ns { return }
+            let .Some(sel_idx) = find_selected_index(s) else { return }
+            let cur = s.sessions[sel_idx]
+            if resolve_prompt_action(cur.state, cur.block_reason, cur.preview) != PromptAction.YesNo { return }
+            s.approval_cooldown_until_ns = now + 800_000_000
+            let target = cur.name.clone()
+            send_checked(
+                mut s,
+                target,
+                ClientMsg { op: "send", name: target.clone(), text: "n", enter: true },
+                "Sent \"n\" to $target · waiting for response",
+                false,
+            )
+        },
+        .SendContinue => {
+            let .Some(sel_idx) = find_selected_index(s) else { return }
+            let target = s.sessions[sel_idx].name.clone()
+            send_checked(
+                mut s,
+                target,
+                ClientMsg { op: "send", name: target.clone(), data_b64: key_to_b64("enter"), enter: false },
+                "Sent Enter to $target",
+                false,
+            )
+        },
+        .SendKey(k) => {
+            let .Some(sel_idx) = find_selected_index(s) else { return }
+            let cur = s.sessions[sel_idx]
+            if cur.state == "exited" { return }
+            let target = cur.name.clone()
+            let b64 = key_to_b64(k)
+            send_checked(
+                mut s,
+                target,
+                ClientMsg { op: "send", name: target.clone(), data_b64: b64, enter: false },
+                "Sent key '$k' → $target",
+                false,
+            )
         },
         .SendCtrlC => {
-            if s.selected < s.sessions.len() {
-                let target = s.sessions[s.selected].name.clone()
-                if !s.demo {
-                    let b64 = std.enc.base64_str([0x03u8], .Standard)
-                    let _ = rpc_call(s.sock_path, ClientMsg { op: "send", name: target.clone(), data_b64: b64, enter: false })
-                    refresh_live(mut s)
-                }
-                s.status_note = "Sent Ctrl+C to $target"
-            }
+            let .Some(sel_idx) = find_selected_index(s) else { return }
+            let cur = s.sessions[sel_idx]
+            if cur.state == "exited" { return }
+            let target = cur.name.clone()
+            let b64 = std.enc.base64_str([0x03u8], .Standard)
+            send_checked(
+                mut s,
+                target,
+                ClientMsg { op: "send", name: target.clone(), data_b64: b64, enter: false },
+                "Sent Ctrl+C → $target",
+                false,
+            )
         },
         .SpawnShell => {
-            if !s.demo {
-                let _ = rpc_call(s.sock_path, ClientMsg { op: "run" })
-                refresh_live(mut s)
+            if s.demo {
+                set_feedback(mut s, .Ok, "Spawned new shell (demo)")
+                return
             }
-            s.status_note = "Spawned new shell session"
+            match rpc_call(s.sock_path, ClientMsg { op: "run" }) {
+                .Ok(resp) => {
+                    if resp.ok {
+                        let created = resp.name.clone()
+                        s.filter = 0
+                        if !created.is_empty() {
+                            let prev_sel = s.selected_name.clone()
+                            switch_draft(mut s, prev_sel, created)
+                            s.selected_name = created.clone()
+                            s.selected_pid = resp.pid
+                        }
+                        refresh_live(mut s)
+                        set_feedback(mut s, .Ok, "Started session '$created'")
+                    } else {
+                        set_feedback(mut s, .Error, "Spawn failed · ${resp.error}")
+                    }
+                },
+                .Err(_) => {
+                    s.conn_state = .Disconnected
+                    set_feedback(mut s, .Error, "Daemon unreachable · cannot start shell")
+                },
+            }
         },
         .KillSelected => {
-            if s.selected < s.sessions.len() {
-                let target = s.sessions[s.selected].name.clone()
-                if !s.demo {
-                    let _ = rpc_call(s.sock_path, ClientMsg { op: "kill", name: target.clone() })
-                    refresh_live(mut s)
-                }
-                s.status_note = "Killed $target"
+            let .Some(sel_idx) = find_selected_index(s) else { return }
+            let cur = s.sessions[sel_idx]
+            let target = cur.name.clone()
+            let now = std.perf.now_ns()
+            // Live sessions require a two-step confirmation within 3 seconds
+            if cur.state != "exited" && (s.confirm_kill_target != target || now >= s.confirm_kill_until_ns) {
+                s.confirm_kill_target = target.clone()
+                s.confirm_kill_until_ns = now + 3_000_000_000
+                set_feedback(mut s, .Info, "Click Confirm Kill within 3s to terminate '$target'")
+                return
+            }
+            s.confirm_kill_target = ""
+            if s.demo {
+                set_feedback(mut s, .Ok, "Killed '$target' (demo)")
+                return
+            }
+            match rpc_call(s.sock_path, ClientMsg { op: "kill", name: target.clone() }) {
+                .Ok(resp) => {
+                    if resp.ok {
+                        let _ = s.drafts.remove(target.clone())
+                        refresh_live(mut s)
+                        set_feedback(mut s, .Ok, "Terminated '$target'")
+                    } else {
+                        set_feedback(mut s, .Error, "Kill failed · ${resp.error}")
+                    }
+                },
+                .Err(_) => {
+                    s.conn_state = .Disconnected
+                    set_feedback(mut s, .Error, "Connection lost · kill status unknown")
+                },
             }
         },
     }
 }
 
 priv fn render_screenshot(state: AppState, out_path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
-    let sh = ui.Window.open(980.0, 620.0, "Vein", .Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
-    let sc = ui.Scene.open<Msg>(16384, 980.0, 620.0)
+    let sh = ui.Window.open(1080.0, 680.0, "Vein", .Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    let sc = ui.Scene.open<Msg>(24576, 1080.0, 680.0)
     // Two steps ensure layout & text metrics settle cleanly
     let kind1 = ui.Scene.step_host_with(mut sc, state, mut sh, draw_app)
     let _ = ui.Window.present_offscreen(mut sh, mut sc, kind1, true)
@@ -592,22 +1672,51 @@ pub fn main() -> u8 {
             return render_screenshot(state, screenshot_path)
         }
 
-        ui.app.run(
-            "Vein — Coding Agent Terminal Monitor",
-            980.0,
-            620.0,
-            move state,
-            draw_app,
+        let runner = ui.app.Runner.open<WinId, Msg>()
+        defer runner.close()
+        while runner.next(
+            mut state,
+            { st, mut sh =>
+                sh.window(.Main, "Vein — Coding Agent Terminal Monitor", 1080.0, 680.0)
+                if !st.demo {
+                    sh.every("poll", std.time.millis(500), .Tick)
+                }
+            },
+            { _win, st, mut v => draw_app(st, mut v) },
             { mut st, move m, mut cmds => on_msg(mut st, move m, mut cmds) },
-        )
+        ) {
+            ()
+        }
+        0
     }
 }
 
-test "vein-ui builds demo layout cleanly in headless scene" {
+test "vein-ui layout, prompt classification, truncation, and filter reconciliation" {
     let sh = ui.Window.headless(.Dark)
-    let sc = ui.Scene.open<Msg>(8192, 980.0, 620.0)
+    let sc = ui.Scene.open<Msg>(16384, 1080.0, 680.0)
     let st = make_demo_state()
     let _ = ui.Scene.step_outline_with(mut sc, st, mut sh, ui.OutlineText {}, draw_app)
-    assert st.sessions.len() == 4
-    assert st.sessions[0].state == "blocked"
+
+    assert resolve_prompt_action("blocked", "approval prompt", "Do you want to proceed? [y/N]") == PromptAction.YesNo
+    assert resolve_prompt_action("blocked", "approval prompt", "Press Enter to continue") == PromptAction.Continue
+    assert resolve_prompt_action("blocked", "approval prompt", "Allow once / Allow always") == PromptAction.Reply
+    assert resolve_prompt_action("blocked", "password prompt", "Password:") == PromptAction.Password
+    assert resolve_prompt_action("working", "", "[y/N]") == PromptAction.None
+
+    assert truncate_display("Running pkg/verify state exploration...", 29) == "Running pkg/verify state exp…"
+    assert truncate_display("你好世界Vein测试截断", 10) == "你好世界V…"
+    assert format_bytes(18_420) == "17.9 KB"
+    assert format_uptime(245_000) == "4m 05s"
+
+    // Filter reconciliation keeps selection valid and isolates per-session drafts
+    st.input_text = "draft for claude"
+    st.filter = 2
+    let changed = reconcile_selection(mut st)
+    assert changed
+    assert st.selected_name == "codex-verify"
+    assert st.input_text == ""
+    st.filter = 1
+    let _ = reconcile_selection(mut st)
+    assert st.selected_name == "claude-refactor"
+    assert st.input_text == "draft for claude"
 }
