@@ -1,7 +1,7 @@
 /// NDJSON IPC protocol over Vein's owner-only Unix domain socket (`namespace vein`).
 namespace vein
 
-pub const VEIN_VERSION: str = "0.1.0"
+pub const VEIN_VERSION: str = "0.1.1"
 
 /// Snapshot summary of a single managed session returned by `ls`, `snapshot`, `run`, and `wait`.
 @derive(std.Json, Eq, Show)

@@ -1,6 +1,6 @@
 Package {
     name: "vein"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "vein.main"
     deps: [
         Dep { name: "pty", source: .Blood, caps: [.Clock, .Env, .Fs, .Process, .Stdio], allow_ffi: true }
