@@ -45,6 +45,8 @@ priv fn ClientConn.new() -> ClientConn {
 
 /// One managed terminal session. Linear because it owns `Option<pty.Pty>`.
 priv struct Session {
+    session_id: u64,
+    prompt_epoch: u64,
     name: str,
     program: str,
     cwd: str,
@@ -221,6 +223,8 @@ priv fn session_summary(s: Session, now_ns: u64) -> SessionSummary {
     let vt_cwd = s.term.cwd()
     let title = s.term.title()
     SessionSummary {
+        session_id: s.session_id,
+        prompt_epoch: s.prompt_epoch,
         name: s.name.clone(),
         program: s.program.clone(),
         cwd: s.cwd.clone(),
@@ -456,6 +460,7 @@ priv fn refresh_session(
         }
         s.machine = step_machine(s.machine, ev)
         s.machine = SessionMachine { state: next_state, block_reason: next_reason, ..s.machine }
+        s.prompt_epoch += 1
         let preview = last_non_empty_line(plain)
 
         if just_exited {
@@ -536,6 +541,7 @@ priv fn drain_pty_session(
                 s.total_bytes += chunk.len()
                 s.last_output_ns = now_ns
                 s.has_output = true
+                s.prompt_epoch += 1
                 if s.machine.state != AgentState.Exited {
                     s.machine = step_machine(s.machine, .OutputBurst)
                 }
@@ -613,13 +619,14 @@ priv fn has_session_name(sessions: Vec<Session>, name: str) -> bool {
     false
 }
 
-priv fn auto_session_name(sessions: Vec<Session>, mut counter: u64) -> str {
+priv fn auto_session_name(sessions: Vec<Session>) -> str {
+    let n: u64 = 1
     loop {
-        counter += 1
-        let cand = "s-$counter"
+        let cand = "s-$n"
         if !has_session_name(sessions, cand) {
             return cand
         }
+        n += 1
     }
 }
 
@@ -725,9 +732,41 @@ priv fn handle_client_msg(
         return false
     }
 
+    if msg.op == "snapshot" {
+        let uptime_ms = if now_ns >= started_ns { (now_ns - started_ns) / 1_000_000 } else { 0 }
+        let list = Vec.new<SessionSummary>()
+        let read_name = ""
+        let read_text = ""
+        let read_sid: u64 = 0
+        let view_s = Vec.view_linear(sessions)
+        let read_lines = if msg.lines > 0 { msg.lines } else { 40 }
+        for i in 0..view_s.len() {
+            list.push(session_summary(view_s[i], now_ns))
+            let match_by_id = msg.expected_session_id > 0 && view_s[i].session_id == msg.expected_session_id
+            let match_by_name = msg.expected_session_id == 0 && !msg.name.is_empty() && view_s[i].name == msg.name
+            if match_by_id || match_by_name {
+                read_name = view_s[i].name.clone()
+                read_sid = view_s[i].session_id
+                read_text = tail_lines(view_s[i].term.format_plain(500), read_lines)
+            }
+        }
+        queue_msg(mut c, ServerMsg {
+            ok: true,
+            kind: "snapshot",
+            version: VEIN_VERSION,
+            pid: std.sys.Process.pid(),
+            uptime_ms: uptime_ms,
+            session_id: read_sid,
+            name: read_name,
+            text: read_text,
+            sessions: move list,
+        })
+        return false
+    }
+
     if msg.op == "run" {
         let name = if msg.name.is_empty() {
-            auto_session_name(sessions, mut next_id)
+            auto_session_name(sessions)
         } else {
             msg.name.clone()
         }
@@ -764,7 +803,11 @@ priv fn handle_client_msg(
                     let _ = watch_fd(mut poll, raw_fd, TOKEN_PTY_BASE + raw_fd.to_u64(), std.sys.Interest.of(.Readable))
                 }
                 let term = vt.Terminal.new(rows.to_u64(), cols.to_u64())
+                next_id += 1
+                let sid = next_id
                 let sess = Session {
+                    session_id: sid,
+                    prompt_epoch: 1,
                     name: name.clone(),
                     program: prog.clone(),
                     cwd: cwd.clone(),
@@ -790,6 +833,7 @@ priv fn handle_client_msg(
                 queue_msg(mut c, ServerMsg {
                     ok: true,
                     kind: "started",
+                    session_id: sid,
                     name: name,
                     pid: pid,
                     state: "starting",
@@ -855,20 +899,31 @@ priv fn handle_client_msg(
             let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
             if s.name == msg.name {
                 found = true
-                let handle = std.mem.replace(mut s.pty_handle, .None)
-                match move handle {
-                    .Some(p) => {
-                        let p_mut = move p
-                        let wr: Result<(), std.sys.IoError> = try pty.Pty.write_all(mut p_mut, payload)
-                        if wr is .Err(_) {
-                            write_err = "failed to write to session PTY"
-                        } else {
-                            s.last_output_ns = now_ns
-                            s.machine = step_machine(s.machine, .OutputBurst)
-                        }
-                        put_pty_back(mut s.pty_handle, move p_mut)
-                    },
-                    .None => write_err = "session '${msg.name}' has already exited",
+                if msg.expected_session_id > 0 && s.session_id != msg.expected_session_id {
+                    write_err = "session '${msg.name}' identity changed — send rejected"
+                } else if msg.expected_pid > 0 && s.pid != msg.expected_pid {
+                    write_err = "session '${msg.name}' pid changed — send rejected"
+                } else if msg.expected_prompt_epoch > 0 && (s.machine.state != AgentState.Blocked || s.prompt_epoch != msg.expected_prompt_epoch) {
+                    write_err = "prompt changed or no longer waiting for approval"
+                } else if msg.reject_password_mode && s.machine.block_reason == BlockReason.PasswordPrompt {
+                    write_err = "session entered password prompt — use attach"
+                } else {
+                    let handle = std.mem.replace(mut s.pty_handle, .None)
+                    match move handle {
+                        .Some(p) => {
+                            let p_mut = move p
+                            let wr: Result<(), std.sys.IoError> = try pty.Pty.write_all(mut p_mut, payload)
+                            if wr is .Err(_) {
+                                write_err = "failed to write to session PTY"
+                            } else {
+                                s.last_output_ns = now_ns
+                                s.prompt_epoch += 1
+                                s.machine = step_machine(s.machine, .OutputBurst)
+                            }
+                            put_pty_back(mut s.pty_handle, move p_mut)
+                        },
+                        .None => write_err = "session '${msg.name}' has already exited",
+                    }
                 }
             }
             Vec.push_linear(mut kept, move s)
@@ -970,14 +1025,27 @@ priv fn handle_client_msg(
 
     if msg.op == "kill" {
         let killed: u64 = 0
+        let kill_err = ""
         let kept = Vec.new_linear<Session>()
         let killed_names = Vec.new<str>()
         while !Vec.is_empty_linear(sessions) {
             let s = try { Vec.pop_linear(mut sessions)? } catch { std.NotFound {} => break }
-            if msg.all || s.name == msg.name {
+            if msg.all {
                 killed_names.push(s.name.clone())
                 close_session(move s, true, mut poll)
                 killed += 1
+            } else if s.name == msg.name {
+                if msg.expected_session_id > 0 && s.session_id != msg.expected_session_id {
+                    kill_err = "session '${msg.name}' identity changed — kill aborted"
+                    Vec.push_linear(mut kept, move s)
+                } else if msg.expected_pid > 0 && s.pid != msg.expected_pid {
+                    kill_err = "session '${msg.name}' pid changed — kill aborted"
+                    Vec.push_linear(mut kept, move s)
+                } else {
+                    killed_names.push(s.name.clone())
+                    close_session(move s, true, mut poll)
+                    killed += 1
+                }
             } else {
                 Vec.push_linear(mut kept, move s)
             }
@@ -1001,7 +1069,9 @@ priv fn handle_client_msg(
             wake_waiters_for(mut conns, mut poll, kn, .Exited, .None, -1, "", "", now_ns, true)
         }
 
-        if killed == 0 && !msg.all {
+        if !kill_err.is_empty() {
+            queue_msg(mut c, server_err(kill_err))
+        } else if killed == 0 && !msg.all {
             queue_msg(mut c, server_err("session '${msg.name}' not found"))
         } else {
             queue_msg(mut c, ServerMsg { ok: true, kind: "killed", name: msg.name.clone(), text: "$killed" })

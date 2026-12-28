@@ -3,9 +3,11 @@ namespace vein
 
 pub const VEIN_VERSION: str = "0.1.0"
 
-/// Snapshot summary of a single managed session returned by `ls`, `run`, and `wait`.
+/// Snapshot summary of a single managed session returned by `ls`, `snapshot`, `run`, and `wait`.
 @derive(std.Json, Eq, Show)
 pub struct SessionSummary {
+    pub session_id: u64 = 0,
+    pub prompt_epoch: u64 = 0,
     pub name: str = "",
     pub program: str = "",
     pub cwd: str = "",
@@ -44,6 +46,10 @@ pub struct ClientMsg {
     pub until: str = "ready",
     pub output_match: str = "",
     pub timeout_ms: u64 = 0,
+    pub expected_session_id: u64 = 0,
+    pub expected_pid: u32 = 0,
+    pub expected_prompt_epoch: u64 = 0,
+    pub reject_password_mode: bool = false,
 }
 
 /// Response / stream frame sent from the Vein daemon to a client (one JSON object per line).
@@ -54,6 +60,7 @@ pub struct ServerMsg {
     pub event: str = "",
     pub error: str = "",
     pub version: str = "",
+    pub session_id: u64 = 0,
     pub pid: u32 = 0,
     pub uptime_ms: u64 = 0,
     pub name: str = "",

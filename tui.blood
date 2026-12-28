@@ -1,13 +1,14 @@
 /// Interactive multi-session TUI dashboard built on Blood's `pkg/terminal` (`namespace vein`).
 ///
 /// Rendering (`draw_dashboard`) is pure over `terminal.Grid` so it can be unit-tested without a
-/// real TTY, while `run_tui` drives `terminal.Host` + `terminal.Screen` and seamlessly transitions
-/// into live `attach_session` when you press Enter on a session.
+/// real TTY, while `run_tui` drives `terminal.Host` + `terminal.Screen` using bounded non-blocking
+/// `snapshot` RPCs, locked edit targets, atomic identity/prompt-epoch guards, and responsive panes.
 namespace vein
 
 /// Pure UI state for the interactive Vein TUI dashboard.
 pub struct TuiState {
     pub sessions: Vec<SessionSummary> = [],
+    pub selected_session_id: u64 = 0,
     pub selected_name: str = "",
     pub selected_pid: u32 = 0,
     pub scroll_offset: u64 = 0,
@@ -18,16 +19,30 @@ pub struct TuiState {
     pub preview_text: str = "",
     pub preview_error: str = "",
     pub daemon_online: bool = true,
+    pub synced_once: bool = false,
     pub daemon_pid: u32 = 0,
     pub status_msg: str = "",
     pub status_is_err: bool = false,
     pub status_at_ns: u64 = 0,
     pub input_mode: bool = false,
     pub input_buf: str = "",
+    pub input_err: str = "",
+    /// Locked target identity while editing in `input_mode` so background refreshes never retarget Enter.
+    pub edit_session_id: u64 = 0,
+    pub edit_name: str = "",
+    pub edit_pid: u32 = 0,
     pub drafts: Map<str, str> = Map.new<str, str>(),
-    pub confirm_kill_target: str = "",
+    pub confirm_kill_daemon_pid: u32 = 0,
+    pub confirm_kill_session_id: u64 = 0,
+    pub confirm_kill_pid: u32 = 0,
+    pub confirm_kill_name: str = "",
     pub confirm_kill_until_ns: u64 = 0,
     pub rev: u64 = 1,
+}
+
+/// Unified TUI write gate: blocks all writes when daemon is offline or stale.
+pub fn tui_can_write(state: TuiState) -> bool {
+    state.daemon_online && state.synced_once
 }
 
 priv fn state_badge_style(state: str) -> (str, terminal.Style) {
@@ -88,35 +103,78 @@ priv fn tui_visible_indices(sessions: Vec<SessionSummary>, filter: u64) -> Vec<u
     out
 }
 
+priv fn tui_clear_kill_confirm(mut state: TuiState) {
+    state.confirm_kill_daemon_pid = 0
+    state.confirm_kill_session_id = 0
+    state.confirm_kill_pid = 0
+    state.confirm_kill_name = ""
+    state.confirm_kill_until_ns = 0
+}
+
+priv fn tui_is_kill_confirmed(state: TuiState, cur: SessionSummary, now_ns: u64) -> bool {
+    !state.confirm_kill_name.is_empty()
+        && now_ns < state.confirm_kill_until_ns
+        && state.confirm_kill_daemon_pid == state.daemon_pid
+        && state.confirm_kill_session_id == cur.session_id
+        && state.confirm_kill_pid == cur.pid
+        && state.confirm_kill_name == cur.name
+}
+
 priv fn tui_find_selected(state: TuiState) -> Option<(u64, u64)> {
-    if state.selected_name.is_empty() {
-        return .None
-    }
     let vis = tui_visible_indices(state.sessions, state.filter)
-    for vi in 0..vis.len() {
-        let idx = vis[vi]
-        if state.sessions[idx].name == state.selected_name && state.sessions[idx].pid == state.selected_pid {
-            return .Some((vi, idx))
+    if state.selected_session_id > 0 {
+        for vi in 0..vis.len() {
+            let idx = vis[vi]
+            if state.sessions[idx].session_id == state.selected_session_id {
+                return .Some((vi, idx))
+            }
         }
     }
-    for vi in 0..vis.len() {
-        let idx = vis[vi]
-        if state.sessions[idx].name == state.selected_name {
-            return .Some((vi, idx))
+    if !state.selected_name.is_empty() {
+        for vi in 0..vis.len() {
+            let idx = vis[vi]
+            if state.sessions[idx].name == state.selected_name && state.sessions[idx].pid == state.selected_pid {
+                return .Some((vi, idx))
+            }
         }
     }
     .None
 }
 
-priv fn tui_is_yes_no_prompt(s: SessionSummary) -> bool {
+/// Finds the locked `input_mode` edit target across ALL live sessions (even if filtered out).
+priv fn tui_find_edit_target(state: TuiState) -> Option<u64> {
+    if state.edit_session_id > 0 {
+        for i in 0..state.sessions.len() {
+            if state.sessions[i].session_id == state.edit_session_id {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    if !state.edit_name.is_empty() {
+        for i in 0..state.sessions.len() {
+            if state.sessions[i].name == state.edit_name && state.sessions[i].pid == state.edit_pid {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Strict binary yes/no approval check (`[y/n]`, `(y/n)`, `[yes/no]` only).
+pub fn tui_is_yes_no_prompt(s: SessionSummary) -> bool {
     s.state == "blocked"
         && s.block_reason == "approval prompt"
         && (contains_ascii_ci(s.preview, "[y/n]")
             || contains_ascii_ci(s.preview, "(y/n)")
-            || contains_ascii_ci(s.preview, "[yes/no]")
-            || contains_ascii_ci(s.preview, "do you want to proceed")
-            || contains_ascii_ci(s.preview, "confirm?")
-            || contains_ascii_ci(s.preview, "continue?"))
+            || contains_ascii_ci(s.preview, "[yes/no]"))
+}
+
+priv fn tui_can_approve(state: TuiState, cur: SessionSummary) -> bool {
+    tui_can_write(state)
+        && state.preview_error.is_empty()
+        && !state.preview_text.is_empty()
+        && tui_is_yes_no_prompt(cur)
 }
 
 priv fn tui_switch_draft(mut state: TuiState, old_name: str, new_name: str) {
@@ -131,44 +189,60 @@ priv fn tui_switch_draft(mut state: TuiState, old_name: str, new_name: str) {
     state.input_buf = if new_name.is_empty() { "" } else { state.drafts.lookup(new_name) ?? "" }
 }
 
-priv fn tui_reconcile_selection(mut state: TuiState, list_height: u64) {
+/// Reconciles selection strictly by `(session_id, pid)` identity and adjusts `scroll_offset`.
+/// While `input_mode` is active, drafts are NOT overwritten so editing never loses text.
+pub fn tui_reconcile_selection(mut state: TuiState, list_height: u64) -> bool {
+    let prev_id = state.selected_session_id
     let prev_name = state.selected_name.clone()
+    let prev_pid = state.selected_pid
     let vis = tui_visible_indices(state.sessions, state.filter)
     let sel_vi: u64 = 0
+    let changed = false
+
     if tui_find_selected(state) is .Some((vi, idx)) {
         sel_vi = vi
+        state.selected_session_id = state.sessions[idx].session_id
         state.selected_name = state.sessions[idx].name.clone()
         state.selected_pid = state.sessions[idx].pid
     } else if vis.len() > 0 {
         sel_vi = 0
         let idx = vis[0]
-        let nm = state.sessions[idx].name.clone()
-        tui_switch_draft(mut state, prev_name, nm.clone())
-        state.selected_name = nm
-        state.selected_pid = state.sessions[idx].pid
-        state.confirm_kill_target = ""
+        let cur = state.sessions[idx]
+        if !state.input_mode {
+            tui_switch_draft(mut state, prev_name, cur.name)
+        }
+        state.selected_session_id = cur.session_id
+        state.selected_name = cur.name.clone()
+        state.selected_pid = cur.pid
+        tui_clear_kill_confirm(mut state)
+        changed = prev_id != cur.session_id || prev_name != cur.name || prev_pid != cur.pid
     } else {
-        tui_switch_draft(mut state, prev_name, "")
+        if !state.input_mode {
+            tui_switch_draft(mut state, prev_name, "")
+        }
+        state.selected_session_id = 0
         state.selected_name = ""
         state.selected_pid = 0
         state.preview_text = ""
         state.preview_error = ""
         state.scroll_offset = 0
-        state.confirm_kill_target = ""
-        return
+        tui_clear_kill_confirm(mut state)
+        return !prev_name.is_empty()
     }
+
     let h = if list_height > 0 { list_height } else { 1 }
     if sel_vi < state.scroll_offset {
         state.scroll_offset = sel_vi
     } else if sel_vi >= state.scroll_offset + h {
         state.scroll_offset = sel_vi + 1 - h
     }
+    changed
 }
 
 priv fn preview_line_style(line: str, is_blocked: bool, norm: terminal.Style) -> terminal.Style {
     let t = line.trim()
     if is_blocked
-        && (t.starts_with("❯") || contains_ascii_ci(t, "[y/n]") || contains_ascii_ci(t, "do you want") || contains_ascii_ci(t, "password:"))
+        && (t.starts_with("❯") || contains_ascii_ci(t, "[y/n]") || contains_ascii_ci(t, "(y/n)") || contains_ascii_ci(t, "[yes/no]") || contains_ascii_ci(t, "password:"))
     {
         terminal.style_full(terminal.rgb(253, 214, 102), terminal.Color.Default, terminal.ATTR_BOLD)
     } else if t.starts_with("$ ") || t.starts_with("% ") {
@@ -196,7 +270,7 @@ priv fn draw_session_list_pane(
     w: u64,
     h: u64,
 ) {
-    let dim_style = terminal.style_fg(terminal.rgb(122, 134, 156))
+    let dim_style = terminal.style_fg(terminal.rgb(136, 148, 170))
     let border_style = terminal.style_fg(terminal.rgb(58, 70, 92))
     let sel_bg = terminal.rgb(30, 40, 58)
     let sel_style = terminal.style_full(terminal.rgb(245, 248, 255), sel_bg, terminal.ATTR_BOLD)
@@ -265,7 +339,7 @@ priv fn draw_preview_pane(
     w: u64,
     h: u64,
 ) {
-    let dim_style = terminal.style_fg(terminal.rgb(122, 134, 156))
+    let dim_style = terminal.style_fg(terminal.rgb(136, 148, 170))
     let border_style = terminal.style_fg(terminal.rgb(58, 70, 92))
     let warn_border = terminal.style_fg(terminal.rgb(184, 134, 38))
     let norm_style = terminal.style_fg(terminal.rgb(214, 224, 238))
@@ -288,11 +362,14 @@ priv fn draw_preview_pane(
         let _ = terminal.put_str_fit(mut g, x + 2, y, inner_w, title_line, title_style, .Right)
 
         let meta_row = y + 1
-        if cur.state == "blocked" {
+        if !state.daemon_online {
+            terminal.fill_rect(mut g, terminal.rect(x + 1, meta_row, w - 2, 1), std.text.Char(32u32), alert_style)
+            let _ = terminal.put_str_fit(mut g, x + 2, meta_row, inner_w, " ▲ CONNECTION LOST (STALE) — writes paused, press 'r' to retry ", alert_style, .Right)
+        } else if cur.state == "blocked" {
             terminal.fill_rect(mut g, terminal.rect(x + 1, meta_row, w - 2, 1), std.text.Char(32u32), alert_style)
             let alert_txt = if cur.block_reason == "password prompt" {
                 " ▲ PASSWORD REQUIRED — press Enter to attach securely "
-            } else if tui_is_yes_no_prompt(cur) {
+            } else if tui_can_approve(state, cur) {
                 " ▲ APPROVAL PROMPT — press 'y' to approve or 's' to reply "
             } else {
                 " ▲ WAITING FOR INPUT (${cur.block_reason}) — press 's' to reply or Enter to attach "
@@ -342,7 +419,7 @@ pub fn draw_dashboard(mut g: terminal.Grid, state: TuiState) {
     let bg_bar = terminal.rgb(18, 23, 33)
     let bar_style = terminal.style_full(terminal.rgb(228, 234, 244), bg_bar, terminal.ATTR_NONE)
     let brand_style = terminal.style_full(terminal.rgb(255, 255, 255), terminal.rgb(218, 56, 72), terminal.ATTR_BOLD)
-    let dim_bar_style = terminal.style_fg_bg(terminal.rgb(132, 144, 166), bg_bar)
+    let dim_bar_style = terminal.style_fg_bg(terminal.rgb(142, 154, 176), bg_bar)
     let work_bar_style = terminal.style_full(terminal.rgb(52, 211, 153), bg_bar, terminal.ATTR_BOLD)
     let warn_bar_style = terminal.style_full(terminal.rgb(251, 191, 36), bg_bar, terminal.ATTR_BOLD)
     let err_bar_style = terminal.style_full(terminal.rgb(248, 152, 156), bg_bar, terminal.ATTR_BOLD)
@@ -369,7 +446,7 @@ pub fn draw_dashboard(mut g: terminal.Grid, state: TuiState) {
     if x + 10 < cols {
         x += terminal.put_str_fit(mut g, x, 0, cols - x, "$ce exited", dim_bar_style, .Right)
     }
-    let daemon_txt = if state.daemon_online { "daemon #${state.daemon_pid} " } else { "daemon offline " }
+    let daemon_txt = if state.daemon_online { "daemon #${state.daemon_pid} " } else { "daemon stale/offline " }
     if cols > daemon_txt.len() + x + 2 {
         let _ = terminal.put_str_fit(mut g, cols - daemon_txt.len(), 0, daemon_txt.len(), daemon_txt, if state.daemon_online { dim_bar_style } else { err_bar_style }, .Right)
     }
@@ -389,30 +466,69 @@ pub fn draw_dashboard(mut g: terminal.Grid, state: TuiState) {
         draw_preview_pane(mut g, state, left_w, body_y, cols - left_w, body_h)
     }
 
-    // 3. Bottom Bar
+    // 3. Bottom Bar (input_mode shows errors visibly alongside draft; kill confirm shown independently)
     let bot_y = rows - 1
     terminal.fill_rect(mut g, terminal.rect(0, bot_y, cols, 1), std.text.Char(32u32), bar_style)
+    let now_ns = std.perf.now_ns()
+    let has_kill_prompt = !state.confirm_kill_name.is_empty() && now_ns < state.confirm_kill_until_ns
+
     if state.input_mode {
-        let prompt = " send> ${state.input_buf}_   (Enter send, Esc cancel)"
-        let _ = terminal.put_str_fit(mut g, 1, bot_y, cols - 2, prompt, warn_bar_style, .Left)
+        if !state.input_err.is_empty() {
+            let err_prefix = " ERR: ${state.input_err} | "
+            let used = terminal.put_str_fit(mut g, 1, bot_y, cols / 2, err_prefix, err_bar_style, .Right)
+            let rem = if cols > used + 2 { cols - used - 2 } else { 0 }
+            if rem > 0 {
+                let prompt = "${state.edit_name}> ${state.input_buf}_"
+                let _ = terminal.put_str_fit(mut g, 1 + used, bot_y, rem, prompt, warn_bar_style, .Left)
+            }
+        } else {
+            let prompt = " ${state.edit_name}> ${state.input_buf}_   (Enter send, Esc cancel)"
+            let _ = terminal.put_str_fit(mut g, 1, bot_y, cols - 2, prompt, warn_bar_style, .Left)
+        }
+    } else if has_kill_prompt {
+        let kmsg = " press 'x' again within 3s to kill '${state.confirm_kill_name}' (#${state.confirm_kill_pid}) · Esc cancel"
+        let _ = terminal.put_str_fit(mut g, 1, bot_y, cols - 2, kmsg, warn_bar_style, .Right)
     } else if !state.status_msg.is_empty() {
         let st_bar = if state.status_is_err { err_bar_style } else { work_bar_style }
         let _ = terminal.put_str_fit(mut g, 1, bot_y, cols - 2, " ${state.status_msg}", st_bar, .Right)
-    } else {
+    } else if cols < 64 {
+        // Narrow terminal: prioritize Tab view, filter, attach, and quit
         let bx: u64 = 1
-        let pairs: [(str, str); 9] = [
-            ("↑/↓", " select  "),
-            ("Enter", " attach  "),
-            ("y", " approve  "),
-            ("s", " send  "),
-            ("c", " ctrl+c  "),
+        let npairs: [(str, str); 5] = [
+            ("Tab", if state.narrow_preview { " list  " } else { " view  " }),
+            ("Enter", " att  "),
+            ("f", " flt  "),
             ("n", " new  "),
-            ("f", " filter  "),
-            ("x", " kill  "),
             ("q", " quit"),
         ]
-        for pi in 0..9u64 {
-            let (k, desc) = pairs[pi]
+        for pi in 0..5u64 {
+            let (k, desc) = npairs[pi]
+            if bx + k.len() + 2 >= cols { break }
+            bx += terminal.put_str_fit(mut g, bx, bot_y, cols - bx, k, key_bar_style, .Right)
+            if bx + 1 >= cols { break }
+            bx += terminal.put_str_fit(mut g, bx, bot_y, cols - bx, desc, dim_bar_style, .Right)
+        }
+    } else {
+        // Context-aware wide footer: only advertise `y approve` when current session is approvable
+        let show_approve = match tui_find_selected(state) {
+            .Some((_, idx)) => tui_can_approve(state, state.sessions[idx]),
+            .None => false,
+        }
+        let bx: u64 = 1
+        let items = Vec.new<(str, str)>()
+        items.push(("↑/↓", " select  "))
+        items.push(("Enter", " attach  "))
+        if show_approve {
+            items.push(("y", " approve  "))
+        }
+        items.push(("s", " send  "))
+        items.push(("c", " ctrl+c  "))
+        items.push(("n", " new  "))
+        items.push(("f", " filter  "))
+        items.push(("x", " kill  "))
+        items.push(("q", " quit"))
+        for pi in 0..items.len() {
+            let (k, desc) = items[pi]
             if bx + k.len() + 2 >= cols { break }
             bx += terminal.put_str_fit(mut g, bx, bot_y, cols - bx, k, key_bar_style, .Right)
             if bx + 1 >= cols { break }
@@ -421,57 +537,97 @@ pub fn draw_dashboard(mut g: terminal.Grid, state: TuiState) {
     }
 }
 
-priv fn fetch_tui_preview(sock_path: str, mut state: TuiState) needs { std.sys.Unix, std.sys.Net } {
-    if state.selected_name.is_empty() {
-        state.preview_text = ""
-        state.preview_error = ""
-        return
+/// Refreshes TUI state via ONE bounded non-blocking `snapshot` RPC (800ms timeout).
+/// Returns `true` only when a fresh valid snapshot succeeded.
+priv fn refresh_tui_data(sock_path: str, mut state: TuiState, list_h: u64) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll }
+{
+    let now = std.perf.now_ns()
+    if !state.confirm_kill_name.is_empty() && now >= state.confirm_kill_until_ns {
+        tui_clear_kill_confirm(mut state)
+        state.rev += 1
     }
-    match rpc_call(sock_path, ClientMsg { op: "read", name: state.selected_name.clone(), lines: 80 }) {
-        .Ok(r) => {
-            if r.ok {
-                state.preview_text = r.text
+    if !state.status_is_err && !state.status_msg.is_empty() && state.status_at_ns > 0 && now >= state.status_at_ns + 2_500_000_000 {
+        state.status_msg = ""
+        state.rev += 1
+    }
+
+    let req = ClientMsg {
+        op: "snapshot",
+        name: state.selected_name.clone(),
+        expected_session_id: state.selected_session_id,
+        lines: 80,
+    }
+    match rpc_call_timeout(sock_path, req, 800) {
+        .Ok(resp) => {
+            if !resp.ok {
+                state.daemon_online = false
+                state.synced_once = false
+                tui_clear_kill_confirm(mut state)
+                tui_set_status(mut state, true, "sync failed: ${resp.error}")
+                state.rev += 1
+                return false
+            }
+            if state.daemon_pid != resp.pid {
+                tui_clear_kill_confirm(mut state)
+            }
+            state.daemon_online = true
+            state.synced_once = true
+            state.daemon_pid = resp.pid
+            state.sessions = resp.sessions
+            let switched = tui_reconcile_selection(mut state, list_h)
+            if state.selected_name.is_empty() {
+                state.preview_text = ""
+                state.preview_error = ""
+            } else if !switched && resp.session_id == state.selected_session_id && !resp.name.is_empty() {
+                state.preview_text = resp.text
                 state.preview_error = ""
             } else {
-                state.preview_text = ""
-                state.preview_error = if r.error.is_empty() { "failed to read session" } else { r.error }
+                match rpc_call_timeout(sock_path, ClientMsg { op: "read", name: state.selected_name.clone(), lines: 80 }, 600) {
+                    .Ok(r) => {
+                        if r.ok {
+                            state.preview_text = r.text
+                            state.preview_error = ""
+                        } else {
+                            state.preview_text = ""
+                            state.preview_error = if r.error.is_empty() { "failed to read session" } else { r.error }
+                        }
+                    },
+                    .Err(e) => {
+                        state.preview_text = ""
+                        state.preview_error = "preview unavailable: $e"
+                    },
+                }
             }
+            state.rev += 1
+            true
         },
-        .Err(e) => {
-            state.preview_text = ""
-            state.preview_error = "preview unavailable: $e"
+        .Err(_) => {
+            state.daemon_online = false
+            state.synced_once = false
+            tui_clear_kill_confirm(mut state)
+            state.rev += 1
+            false
         },
     }
 }
 
-priv fn refresh_tui_data(sock_path: str, mut state: TuiState, list_h: u64) needs { std.sys.Unix, std.sys.Net } {
-    let now = std.perf.now_ns()
-    if !state.confirm_kill_target.is_empty() && now >= state.confirm_kill_until_ns {
-        state.confirm_kill_target = ""
+/// Validates that the locked `input_mode` target is still live and safe to send plaintext to.
+pub fn tui_validate_edit_target(state: TuiState) -> Result<SessionSummary, str> {
+    if !tui_can_write(state) {
+        return .Err("daemon offline/stale — writes paused")
     }
-    if !state.status_is_err && !state.status_msg.is_empty() && state.status_at_ns > 0 && now >= state.status_at_ns + 2_500_000_000 {
-        state.status_msg = ""
+    let .Some(idx) = tui_find_edit_target(state) else {
+        return .Err("target '${state.edit_name}' no longer exists")
     }
-
-    match ping_daemon(sock_path) {
-        .Some(p) => {
-            state.daemon_online = true
-            state.daemon_pid = p.pid
-        },
-        .None => {
-            state.daemon_online = false
-            state.rev += 1
-            return
-        },
+    let cur = state.sessions[idx]
+    if cur.state == "exited" {
+        return .Err("'${cur.name}' has exited")
     }
-    if rpc_call(sock_path, ClientMsg { op: "ls" }) is .Ok(resp) {
-        if resp.ok {
-            state.sessions = resp.sessions
-            tui_reconcile_selection(mut state, list_h)
-            fetch_tui_preview(sock_path, mut state)
-            state.rev += 1
-        }
+    if cur.block_reason == "password prompt" {
+        return .Err("'${cur.name}' entered password prompt — attach instead")
     }
+    .Ok(cur.clone())
 }
 
 /// Runs the interactive multi-session TUI dashboard. Pressing Enter drops cleanly into
@@ -489,7 +645,7 @@ pub fn run_tui(sock_path: str) -> u8
     }
 
     let state = TuiState {}
-    refresh_tui_data(sock_path, mut state, 20)
+    let _ = refresh_tui_data(sock_path, mut state, 20)
 
     loop {
         let h = terminal.Host.open()
@@ -508,13 +664,15 @@ pub fn run_tui(sock_path: str) -> u8
             let list_h: u64 = if scr.rows > 4 { scr.rows.to_u64() - 4 } else { 1 }
             let now_ns = std.perf.now_ns()
             if now_ns >= last_refresh_ns + 400_000_000 {
-                refresh_tui_data(sock_path, mut state, list_h)
+                let _ = refresh_tui_data(sock_path, mut state, list_h)
                 last_refresh_ns = now_ns
             }
 
             let cur_ws = h.size()
             if cur_ws.ws_col > 0 && cur_ws.ws_row > 0 && (cur_ws.ws_col != scr.cols || cur_ws.ws_row != scr.rows) {
                 scr.fit(cur_ws.ws_col, cur_ws.ws_row)
+                let new_h: u64 = if scr.rows > 4 { scr.rows.to_u64() - 4 } else { 1 }
+                let _ = tui_reconcile_selection(mut state, new_h)
                 state.rev += 1
             }
 
@@ -536,7 +694,26 @@ pub fn run_tui(sock_path: str) -> u8
                         .Resize { cols: nc, rows: nr, .. } => {
                             if nc > 0 && nr > 0 {
                                 scr.fit(nc.to_u16(), nr.to_u16())
+                                let new_h: u64 = if scr.rows > 4 { scr.rows.to_u64() - 4 } else { 1 }
+                                let _ = tui_reconcile_selection(mut state, new_h)
                                 state.rev += 1
+                            }
+                        },
+                        .Paste { span } => {
+                            if state.input_mode {
+                                let off = span.off.to_u64()
+                                let end = off + span.len.to_u64()
+                                if end <= slice.len() {
+                                    if (try std.text.from_utf8_slice(slice[off..end])) is .Ok(pasted) {
+                                        for ch in std.text.chars(pasted) {
+                                            if ch >= 32 {
+                                                std.text.push_char(mut state.input_buf, ch)
+                                            }
+                                        }
+                                        state.input_err = ""
+                                        state.rev += 1
+                                    }
+                                }
                             }
                         },
                         .Key { code, mods, kind, .. } => {
@@ -544,51 +721,58 @@ pub fn run_tui(sock_path: str) -> u8
                             if state.input_mode {
                                 if code == terminal.KEY_ESCAPE {
                                     state.input_mode = false
-                                    state.status_msg = ""
+                                    state.input_err = ""
                                     state.rev += 1
                                 } else if code == terminal.KEY_ENTER {
-                                    if tui_find_selected(state) is .Some((_, idx)) {
-                                        let cur = state.sessions[idx]
-                                        if cur.state == "exited" {
-                                            tui_set_status(mut state, true, "cannot send: '${cur.name}' has exited")
-                                        } else {
+                                    match tui_validate_edit_target(state) {
+                                        .Err(err) => {
+                                            state.input_err = err
+                                        },
+                                        .Ok(cur) => {
                                             let target = cur.name.clone()
                                             let txt = state.input_buf.clone()
-                                            match rpc_call(sock_path, ClientMsg {
+                                            let req = ClientMsg {
                                                 op: "send",
                                                 name: target.clone(),
                                                 text: txt,
                                                 enter: true,
-                                            }) {
+                                                expected_session_id: cur.session_id,
+                                                expected_pid: cur.pid,
+                                                reject_password_mode: true,
+                                            }
+                                            match rpc_call_timeout(sock_path, req, 1000) {
                                                 .Ok(resp) => {
                                                     if resp.ok {
                                                         state.input_buf = ""
+                                                        state.input_err = ""
                                                         let _ = state.drafts.remove(target.clone())
                                                         state.input_mode = false
                                                         tui_set_status(mut state, false, "sent to $target")
-                                                        refresh_tui_data(sock_path, mut state, list_h)
+                                                        let _ = refresh_tui_data(sock_path, mut state, list_h)
                                                     } else {
-                                                        tui_set_status(mut state, true, "send failed: ${resp.error}")
+                                                        state.input_err = if resp.error.is_empty() { "send rejected" } else { resp.error }
                                                     }
                                                 },
                                                 .Err(_) => {
                                                     state.daemon_online = false
-                                                    tui_set_status(mut state, true, "connection lost · delivery unknown")
+                                                    state.synced_once = false
+                                                    state.input_err = "connection lost · delivery unknown"
                                                 },
                                             }
-                                        }
+                                        },
                                     }
                                     state.rev += 1
                                 } else if code == terminal.KEY_BACKSPACE {
                                     if state.input_buf.len() > 0 {
                                         let new_len = state.input_buf.floor_char_boundary(state.input_buf.len() - 1)
                                         state.input_buf = state.input_buf[0..new_len].clone()
+                                        state.input_err = ""
                                         state.rev += 1
                                     }
                                 } else if code >= 32 && (mods & terminal.MOD_CTRL) == 0 {
-                                    // Full Unicode input support (ASCII + CJK + symbols)
                                     if std.text.Char.check(code) is .Some(ch) {
                                         std.text.push_char(mut state.input_buf, ch)
+                                        state.input_err = ""
                                         state.rev += 1
                                     }
                                 }
@@ -596,7 +780,7 @@ pub fn run_tui(sock_path: str) -> u8
                                 if code == 'q' || (code == 'c' && (mods & terminal.MOD_CTRL) != 0) {
                                     quit = true
                                 } else if code == terminal.KEY_ESCAPE {
-                                    state.confirm_kill_target = ""
+                                    tui_clear_kill_confirm(mut state)
                                     state.status_msg = ""
                                     state.rev += 1
                                 } else if code == terminal.KEY_TAB && scr.cols < 64 {
@@ -607,15 +791,15 @@ pub fn run_tui(sock_path: str) -> u8
                                     if tui_find_selected(state) is .Some((vi, _)) {
                                         if vi + 1 < vis.len() {
                                             let next_idx = vis[vi + 1]
+                                            let next_s = state.sessions[next_idx]
                                             let old_n = state.selected_name.clone()
-                                            let new_n = state.sessions[next_idx].name.clone()
-                                            tui_switch_draft(mut state, old_n, new_n.clone())
-                                            state.selected_name = new_n
-                                            state.selected_pid = state.sessions[next_idx].pid
-                                            state.confirm_kill_target = ""
-                                            tui_reconcile_selection(mut state, list_h)
-                                            fetch_tui_preview(sock_path, mut state)
-                                            state.rev += 1
+                                            tui_switch_draft(mut state, old_n, next_s.name)
+                                            state.selected_session_id = next_s.session_id
+                                            state.selected_name = next_s.name.clone()
+                                            state.selected_pid = next_s.pid
+                                            tui_clear_kill_confirm(mut state)
+                                            let _ = tui_reconcile_selection(mut state, list_h)
+                                            let _ = refresh_tui_data(sock_path, mut state, list_h)
                                         }
                                     }
                                 } else if code == terminal.KEY_UP || code == 'k' {
@@ -623,131 +807,207 @@ pub fn run_tui(sock_path: str) -> u8
                                     if tui_find_selected(state) is .Some((vi, _)) {
                                         if vi > 0 {
                                             let prev_idx = vis[vi - 1]
+                                            let prev_s = state.sessions[prev_idx]
                                             let old_n = state.selected_name.clone()
-                                            let new_n = state.sessions[prev_idx].name.clone()
-                                            tui_switch_draft(mut state, old_n, new_n.clone())
-                                            state.selected_name = new_n
-                                            state.selected_pid = state.sessions[prev_idx].pid
-                                            state.confirm_kill_target = ""
-                                            tui_reconcile_selection(mut state, list_h)
-                                            fetch_tui_preview(sock_path, mut state)
-                                            state.rev += 1
+                                            tui_switch_draft(mut state, old_n, prev_s.name)
+                                            state.selected_session_id = prev_s.session_id
+                                            state.selected_name = prev_s.name.clone()
+                                            state.selected_pid = prev_s.pid
+                                            tui_clear_kill_confirm(mut state)
+                                            let _ = tui_reconcile_selection(mut state, list_h)
+                                            let _ = refresh_tui_data(sock_path, mut state, list_h)
                                         }
                                     }
                                 } else if code == terminal.KEY_ENTER {
-                                    if tui_find_selected(state) is .Some((_, idx)) {
+                                    if !tui_can_write(state) {
+                                        tui_set_status(mut state, true, "daemon offline/stale — press 'r' to reconnect")
+                                        state.rev += 1
+                                    } else if tui_find_selected(state) is .Some((_, idx)) {
                                         attach_target = state.sessions[idx].name.clone()
                                     }
                                 } else if code == 'y' {
-                                    if tui_find_selected(state) is .Some((_, idx)) {
+                                    if !tui_can_write(state) {
+                                        tui_set_status(mut state, true, "daemon offline/stale — writes paused")
+                                        state.rev += 1
+                                    } else if tui_find_selected(state) is .Some((_, idx)) {
                                         let cur = state.sessions[idx]
-                                        if !tui_is_yes_no_prompt(cur) {
-                                            tui_set_status(mut state, true, "not an approval prompt — use 's' to send or Enter to attach")
+                                        if !tui_can_approve(state, cur) {
+                                            tui_set_status(mut state, true, "not an approvable [y/N] prompt — use 's' or Enter")
                                             state.rev += 1
                                         } else {
                                             let target = cur.name.clone()
-                                            match rpc_call(sock_path, ClientMsg { op: "send", name: target.clone(), text: "y", enter: true }) {
+                                            let req = ClientMsg {
+                                                op: "send",
+                                                name: target.clone(),
+                                                text: "y",
+                                                enter: true,
+                                                expected_session_id: cur.session_id,
+                                                expected_pid: cur.pid,
+                                                expected_prompt_epoch: cur.prompt_epoch,
+                                            }
+                                            match rpc_call_timeout(sock_path, req, 1000) {
                                                 .Ok(resp) => {
                                                     if resp.ok {
                                                         tui_set_status(mut state, false, "sent 'y' → $target")
-                                                        refresh_tui_data(sock_path, mut state, list_h)
+                                                        let _ = refresh_tui_data(sock_path, mut state, list_h)
                                                     } else {
-                                                        tui_set_status(mut state, true, "approve failed: ${resp.error}")
+                                                        tui_set_status(mut state, true, "approve rejected: ${resp.error}")
+                                                        let _ = refresh_tui_data(sock_path, mut state, list_h)
                                                     }
                                                 },
-                                                .Err(_) => tui_set_status(mut state, true, "connection lost · delivery unknown"),
+                                                .Err(_) => {
+                                                    state.daemon_online = false
+                                                    state.synced_once = false
+                                                    tui_set_status(mut state, true, "connection lost · delivery unknown")
+                                                },
                                             }
                                             state.rev += 1
                                         }
                                     }
                                 } else if code == 'c' {
-                                    if tui_find_selected(state) is .Some((_, idx)) {
+                                    if !tui_can_write(state) {
+                                        tui_set_status(mut state, true, "daemon offline/stale — writes paused")
+                                        state.rev += 1
+                                    } else if tui_find_selected(state) is .Some((_, idx)) {
                                         let cur = state.sessions[idx]
                                         if cur.state == "exited" {
                                             tui_set_status(mut state, true, "'${cur.name}' has already exited")
                                         } else {
                                             let target = cur.name.clone()
-                                            match rpc_call(sock_path, ClientMsg { op: "send", name: target.clone(), data_b64: b64_encode([0x03u8]), enter: false }) {
+                                            let req = ClientMsg {
+                                                op: "send",
+                                                name: target.clone(),
+                                                data_b64: b64_encode([0x03u8]),
+                                                enter: false,
+                                                expected_session_id: cur.session_id,
+                                                expected_pid: cur.pid,
+                                            }
+                                            match rpc_call_timeout(sock_path, req, 1000) {
                                                 .Ok(resp) => {
                                                     if resp.ok {
                                                         tui_set_status(mut state, false, "sent Ctrl+C → $target")
-                                                        refresh_tui_data(sock_path, mut state, list_h)
+                                                        let _ = refresh_tui_data(sock_path, mut state, list_h)
                                                     } else {
-                                                        tui_set_status(mut state, true, "ctrl+c failed: ${resp.error}")
+                                                        tui_set_status(mut state, true, "ctrl+c rejected: ${resp.error}")
                                                     }
                                                 },
-                                                .Err(_) => tui_set_status(mut state, true, "connection lost · delivery unknown"),
+                                                .Err(_) => {
+                                                    state.daemon_online = false
+                                                    state.synced_once = false
+                                                    tui_set_status(mut state, true, "connection lost · delivery unknown")
+                                                },
                                             }
                                         }
                                         state.rev += 1
                                     }
                                 } else if code == 'f' {
                                     state.filter = (state.filter + 1) % 3
-                                    tui_reconcile_selection(mut state, list_h)
-                                    fetch_tui_preview(sock_path, mut state)
+                                    let _ = tui_reconcile_selection(mut state, list_h)
+                                    let _ = refresh_tui_data(sock_path, mut state, list_h)
                                     tui_set_status(mut state, false, "filter: ${tui_filter_label(state.filter)}")
                                     state.rev += 1
                                 } else if code == 's' {
-                                    if tui_find_selected(state) is .Some((_, idx)) {
+                                    if !tui_can_write(state) {
+                                        tui_set_status(mut state, true, "daemon offline/stale — writes paused")
+                                        state.rev += 1
+                                    } else if tui_find_selected(state) is .Some((_, idx)) {
                                         let cur = state.sessions[idx]
                                         if cur.state == "exited" {
                                             tui_set_status(mut state, true, "read-only: '${cur.name}' has exited")
                                         } else if cur.block_reason == "password prompt" {
                                             tui_set_status(mut state, true, "password prompt: press Enter to attach securely")
                                         } else {
+                                            // Lock edit target identity so background refreshes cannot redirect Enter
+                                            state.edit_session_id = cur.session_id
+                                            state.edit_name = cur.name.clone()
+                                            state.edit_pid = cur.pid
+                                            state.input_err = ""
                                             state.input_mode = true
                                         }
                                         state.rev += 1
                                     }
                                 } else if code == 'n' {
-                                    match rpc_call(sock_path, ClientMsg { op: "run", rows: rows, cols: cols }) {
-                                        .Ok(resp) => {
-                                            if resp.ok {
-                                                state.filter = 0
-                                                if !resp.name.is_empty() {
-                                                    tui_switch_draft(mut state, state.selected_name.clone(), resp.name.clone())
-                                                    state.selected_name = resp.name.clone()
-                                                    state.selected_pid = resp.pid
+                                    if !tui_can_write(state) {
+                                        tui_set_status(mut state, true, "daemon offline/stale — cannot spawn")
+                                        state.rev += 1
+                                    } else {
+                                        let req = ClientMsg { op: "run", rows: scr.rows, cols: scr.cols }
+                                        match rpc_call_timeout(sock_path, req, 1200) {
+                                            .Ok(resp) => {
+                                                if resp.ok {
+                                                    state.filter = 0
+                                                    if !resp.name.is_empty() {
+                                                        let prev_n = state.selected_name.clone()
+                                                        tui_switch_draft(mut state, prev_n, resp.name)
+                                                        state.selected_session_id = resp.session_id
+                                                        state.selected_name = resp.name.clone()
+                                                        state.selected_pid = resp.pid
+                                                    }
+                                                    tui_set_status(mut state, false, "started '${resp.name}'")
+                                                    let _ = refresh_tui_data(sock_path, mut state, list_h)
+                                                } else {
+                                                    tui_set_status(mut state, true, "spawn failed: ${resp.error}")
                                                 }
-                                                tui_set_status(mut state, false, "started '${resp.name}'")
-                                                refresh_tui_data(sock_path, mut state, list_h)
-                                            } else {
-                                                tui_set_status(mut state, true, "spawn failed: ${resp.error}")
-                                            }
-                                        },
-                                        .Err(_) => tui_set_status(mut state, true, "daemon unreachable"),
+                                            },
+                                            .Err(_) => {
+                                                state.daemon_online = false
+                                                state.synced_once = false
+                                                tui_set_status(mut state, true, "daemon unreachable")
+                                            },
+                                        }
+                                        state.rev += 1
                                     }
-                                    state.rev += 1
                                 } else if code == 'x' {
-                                    if tui_find_selected(state) is .Some((_, idx)) {
+                                    // Never let key auto-repeat confirm a destructive kill
+                                    if kind == terminal.KEY_REPEAT { continue }
+                                    if !tui_can_write(state) {
+                                        tui_set_status(mut state, true, "daemon offline/stale — writes paused")
+                                        state.rev += 1
+                                    } else if tui_find_selected(state) is .Some((_, idx)) {
                                         let cur = state.sessions[idx]
                                         let target = cur.name.clone()
                                         let now = std.perf.now_ns()
-                                        if cur.state != "exited" && (state.confirm_kill_target != target || now >= state.confirm_kill_until_ns) {
-                                            state.confirm_kill_target = target.clone()
+                                        if cur.state != "exited" && !tui_is_kill_confirmed(state, cur, now) {
+                                            state.confirm_kill_daemon_pid = state.daemon_pid
+                                            state.confirm_kill_session_id = cur.session_id
+                                            state.confirm_kill_pid = cur.pid
+                                            state.confirm_kill_name = target.clone()
                                             state.confirm_kill_until_ns = now + 3_000_000_000
-                                            tui_set_status(mut state, true, "press 'x' again within 3s to kill '$target' (Esc cancel)")
                                             state.rev += 1
                                         } else {
-                                            state.confirm_kill_target = ""
-                                            match rpc_call(sock_path, ClientMsg { op: "kill", name: target.clone() }) {
+                                            tui_clear_kill_confirm(mut state)
+                                            let req = ClientMsg {
+                                                op: "kill",
+                                                name: target.clone(),
+                                                expected_session_id: cur.session_id,
+                                                expected_pid: cur.pid,
+                                            }
+                                            match rpc_call_timeout(sock_path, req, 1000) {
                                                 .Ok(resp) => {
                                                     if resp.ok {
                                                         let _ = state.drafts.remove(target.clone())
                                                         tui_set_status(mut state, false, "killed '$target'")
-                                                        refresh_tui_data(sock_path, mut state, list_h)
+                                                        let _ = refresh_tui_data(sock_path, mut state, list_h)
                                                     } else {
-                                                        tui_set_status(mut state, true, "kill failed: ${resp.error}")
+                                                        tui_set_status(mut state, true, "kill aborted: ${resp.error}")
+                                                        let _ = refresh_tui_data(sock_path, mut state, list_h)
                                                     }
                                                 },
-                                                .Err(_) => tui_set_status(mut state, true, "connection lost · kill status unknown"),
+                                                .Err(_) => {
+                                                    state.daemon_online = false
+                                                    state.synced_once = false
+                                                    tui_set_status(mut state, true, "connection lost · kill status unknown")
+                                                },
                                             }
                                             state.rev += 1
                                         }
                                     }
                                 } else if code == 'r' {
-                                    refresh_tui_data(sock_path, mut state, list_h)
-                                    tui_set_status(mut state, false, "refreshed")
+                                    if refresh_tui_data(sock_path, mut state, list_h) {
+                                        tui_set_status(mut state, false, "refreshed")
+                                    } else {
+                                        tui_set_status(mut state, true, "daemon unreachable")
+                                    }
                                     state.rev += 1
                                 }
                             }
@@ -765,41 +1025,121 @@ pub fn run_tui(sock_path: str) -> u8
         }
         if !attach_target.is_empty() {
             let _ = attach_session(sock_path, attach_target)
-            refresh_tui_data(sock_path, mut state, 20)
+            let _ = refresh_tui_data(sock_path, mut state, 20)
         }
     }
     0
 }
 
-test "draw_dashboard handles normal, narrow, scrolled, and filtered TUI states safely" {
+test "draw_dashboard handles normal, narrow 32x8, 25+ CJK sessions, and error-visible input mode" {
     let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .None, false)
-    let scr = terminal.Screen.from_caps(caps, .Dark, 110, 28)
-    let st = TuiState {
-        daemon_pid: 1234,
-        sessions: [
-            SessionSummary { name: "claude", program: "claude", cwd: "/repo", pid: 2001, state: "blocked", block_reason: "approval prompt", preview: "Do you want to proceed? [y/N]", attached: 1 },
-            SessionSummary { name: "codex", program: "codex", cwd: "/repo", pid: 2002, state: "working", attached: 0 },
-            SessionSummary { name: "tests", program: "/bin/sh", cwd: "/repo", pid: 2003, state: "idle", attached: 0 },
-        ],
-        selected_name: "claude",
-        selected_pid: 2001,
-        preview_text: "$ blood test\nok: check\n❯ Do you want to proceed? [y/N]",
+    let sessions = Vec.new<SessionSummary>()
+    for i in 0..25u64 {
+        sessions.push(SessionSummary {
+            session_id: i + 1,
+            prompt_epoch: 1,
+            name: if i == 0 { "中文代理-超长会话名-claude" } else { "worker-$i" },
+            program: "claude",
+            cwd: "/Users/example/very/long/project/workspace/directory/vein",
+            pid: (2000 + i).to_u32(),
+            state: if i == 0 { "blocked" } else if i % 3 == 0 { "idle" } else { "working" },
+            block_reason: if i == 0 { "approval prompt" } else { "" },
+            preview: if i == 0 { "Apply patch? [y/N]" } else { "running..." },
+        })
     }
+    let st = TuiState {
+        daemon_online: true,
+        synced_once: true,
+        daemon_pid: 1234,
+        sessions: move sessions,
+        selected_session_id: 1,
+        selected_name: "中文代理-超长会话名-claude",
+        selected_pid: 2000,
+        preview_text: "$ blood test\nok: check\n❯ Apply patch? [y/N]",
+    }
+
+    // Standard wide layout
+    let scr = terminal.Screen.from_caps(caps, .Dark, 110, 28)
     draw_dashboard(mut scr.grid, st)
     assert scr.present(1) > 0
-    assert tui_visible_indices(st.sessions, 1).len() == 1
-    assert tui_visible_indices(st.sessions, 2).len() == 2
-    assert tui_is_yes_no_prompt(st.sessions[0])
-    assert !tui_is_yes_no_prompt(st.sessions[1])
 
-    // Narrow 32-col terminal must never underflow
-    let narrow = terminal.Screen.from_caps(caps, .Dark, 32, 12)
+    // Narrow 32x8 terminal (list & preview toggle) must never underflow
+    let narrow = terminal.Screen.from_caps(caps, .Dark, 32, 8)
     draw_dashboard(mut narrow.grid, st)
     assert narrow.present(1) > 0
+    st.narrow_preview = true
+    draw_dashboard(mut narrow.grid, st)
+    assert narrow.present(2) > 0
 
-    // Scroll offset keeps selected item visible when list height is smaller than session count
-    st.selected_name = "tests"
-    st.selected_pid = 2003
-    tui_reconcile_selection(mut st, 2)
-    assert st.scroll_offset == 1
+    // Scrolling through 25 sessions updates scroll_offset cleanly on resize
+    st.selected_session_id = 20
+    st.selected_name = "worker-19"
+    st.selected_pid = 2019
+    let _ = tui_reconcile_selection(mut st, 6)
+    assert st.scroll_offset == 14
+
+    // Visible error in input_mode keeps draft intact
+    st.input_mode = true
+    st.edit_session_id = 1
+    st.edit_name = "中文代理-超长会话名-claude"
+    st.edit_pid = 2000
+    st.input_buf = "keep my draft"
+    st.input_err = "send rejected"
+    draw_dashboard(mut scr.grid, st)
+    assert scr.present(3) > 0
+    assert st.input_buf == "keep my draft"
+}
+
+test "tui safety: strict approval, locked edit target validation, and PID swap revokes kill confirm" {
+    let st = TuiState {
+        daemon_online: true,
+        synced_once: true,
+        daemon_pid: 4242,
+        sessions: [
+            SessionSummary { session_id: 10, prompt_epoch: 3, name: "agent", pid: 500, state: "blocked", block_reason: "approval prompt", preview: "Proceed? [y/N]" },
+            SessionSummary { session_id: 11, prompt_epoch: 1, name: "ambig", pid: 501, state: "blocked", block_reason: "approval prompt", preview: "Allow once / Allow always" },
+        ],
+        selected_session_id: 10,
+        selected_name: "agent",
+        selected_pid: 500,
+        preview_text: "Proceed? [y/N]",
+    }
+
+    // Strict approval check rejects ambiguous prompts and preview errors
+    assert tui_can_approve(st, st.sessions[0])
+    assert !tui_is_yes_no_prompt(st.sessions[1])
+    st.preview_error = "read failed"
+    assert !tui_can_approve(st, st.sessions[0])
+    st.preview_error = ""
+
+    // Locked edit target rejects send if target enters password mode, exits, or daemon goes offline
+    st.input_mode = true
+    st.edit_session_id = 10
+    st.edit_name = "agent"
+    st.edit_pid = 500
+    assert tui_validate_edit_target(st) is .Ok(_)
+    st.sessions[0].block_reason = "password prompt"
+    assert tui_validate_edit_target(st) is .Err(_)
+    st.sessions[0].block_reason = ""
+    st.sessions[0].state = "exited"
+    assert tui_validate_edit_target(st) is .Err(_)
+    st.sessions[0].state = "working"
+    st.daemon_online = false
+    assert !tui_can_write(st)
+    assert tui_validate_edit_target(st) is .Err(_)
+
+    // Same-named session replacement (new session_id / pid) revokes kill confirmation
+    st.daemon_online = true
+    st.synced_once = true
+    st.input_mode = false
+    st.confirm_kill_daemon_pid = 4242
+    st.confirm_kill_session_id = 10
+    st.confirm_kill_pid = 500
+    st.confirm_kill_name = "agent"
+    st.confirm_kill_until_ns = std.perf.now_ns() + 3_000_000_000
+    st.sessions[0] = SessionSummary { session_id: 99, name: "agent", pid: 999, state: "working" }
+    let changed = tui_reconcile_selection(mut st, 10)
+    assert changed
+    assert st.confirm_kill_name.is_empty()
+    assert st.confirm_kill_session_id == 0
 }
