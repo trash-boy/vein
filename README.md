@@ -1,5 +1,7 @@
 # vein
 
+[![BloodPkg](https://bloodpkg.org/badge/trash-boy/vein.svg)](https://bloodpkg.org/pkg/trash-boy/vein/)
+
 **A formally verified terminal runtime for coding agents — written in [Blood](https://blood-lang.org).**
 
 **English** · [简体中文](README.zh-CN.md)
